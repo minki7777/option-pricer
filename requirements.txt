@@ -1,0 +1,9 @@
+streamlit>=1.40
+plotly>=5.20
+numpy>=1.26
+scipy>=1.11
+pandas>=2.0
+pytest>=8.0
+finance-datareader
+yfinance
+requests>=2.31

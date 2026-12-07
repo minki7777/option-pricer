@@ -18,7 +18,7 @@ from models import (
     bs_price, bs_delta,
     binomial_price, binomial_tree, binomial_convergence, binomial_delta,
     mc_price, mc_convergence, mc_sample_paths,
-    put_call_parity_gap,
+    payoff, put_call_parity_gap,
 )
 
 COLORS = {"bs": "#2563eb", "bin": "#ea580c", "mc": "#16a34a", "anti": "#9333ea", "k": "#6b7280"}
@@ -116,14 +116,103 @@ def base_layout(fig, x_title, y_title, height=420):
     return fig
 
 
+def show_strategy():
+    st.title("옵션 전략 손익")
+    st.caption("콜과 풋을 각각 1계약 매수하고 같은 만기까지 보유하는 시나리오입니다. "
+               "초기 행사가와 프리미엄은 예시이며 모든 금액은 포인트 기준입니다.")
+
+    left, right = st.columns(2)
+    spot = left.number_input("기준 지수", min_value=0.01, value=351.2, step=0.1)
+    strategy = right.radio("매수 전략", ["스트래들", "스트랭글"], horizontal=True, key="strategy_kind")
+    with st.expander("후보 행사가 편집"):
+        strike_text = st.text_input(
+            "같은 만기의 행사가를 쉼표로 구분해 입력",
+            value="340, 342.5, 345, 347.5, 350, 352.5, 355, 357.5, 360",
+        )
+
+    try:
+        strikes = sorted({float(item.strip()) for item in strike_text.split(",")})
+        if any(not np.isfinite(strike) or strike <= 0 for strike in strikes):
+            raise ValueError
+    except ValueError:
+        st.error("행사가는 양수만 입력해 주세요. 예시 347.5, 350, 352.5")
+        return
+
+    below = [strike for strike in strikes if strike < spot]
+    above = [strike for strike in strikes if strike > spot]
+    if strategy == "스트래들":
+        nearest = min(strikes, key=lambda strike: abs(strike - spot))
+        candidates = [nearest] if nearest == spot else (
+            below[-1:] + above[:1]
+        )
+        with st.expander("스트래들 행사가 조절"):
+            call_strike = put_strike = st.selectbox(
+                "콜·풋 공통 행사가", candidates, index=candidates.index(nearest),
+                format_func=lambda strike: f"{strike:g}",
+                key=f"straddle_strike_{tuple(candidates)}_{nearest}",
+            )
+    else:
+        if not below or not above:
+            st.info("스트랭글을 구성하려면 후보 목록에 기준 지수보다 낮은 행사가와 높은 행사가가 모두 필요합니다.")
+            return
+        put_strike = left.selectbox("OTM 풋 행사가", below[::-1], format_func=lambda strike: f"{strike:g}")
+        call_strike = right.selectbox("OTM 콜 행사가", above, format_func=lambda strike: f"{strike:g}")
+
+    st.write(f"풋 **{put_strike:g}** 매수 · 콜 **{call_strike:g}** 매수")
+    put_col, call_col = st.columns(2)
+    put_premium = put_col.number_input(
+        "풋 매수 프리미엄", min_value=0.0, value=3.0, step=0.1,
+        key=f"put_premium_{strategy}_{put_strike}",
+    )
+    call_premium = call_col.number_input(
+        "콜 매수 프리미엄", min_value=0.0, value=4.0, step=0.1,
+        key=f"call_premium_{strategy}_{call_strike}",
+    )
+
+    cost = call_premium + put_premium
+    lower = put_strike - cost
+    upper = call_strike + cost
+    cost_col, loss_col, break_col = st.columns(3)
+    cost_col.metric("총 진입 비용", f"{cost:,.2f}p")
+    loss_col.metric("최대 손실액", f"{cost:,.2f}p")
+    if cost == 0:
+        breakeven = f"{put_strike:,.2f}~{call_strike:,.2f}" if put_strike != call_strike else f"{call_strike:,.2f}"
+    else:
+        breakeven = f"{lower:,.2f} / {upper:,.2f}" if lower >= 0 else f"{upper:,.2f}"
+    break_col.metric("만기 손익분기", breakeven)
+
+    padding = 0.15 * spot
+    lo = max(0.0, min(lower, spot) - padding)
+    hi = max(upper, spot) + padding
+    terminal = np.unique(np.r_[np.linspace(lo, hi, 200), put_strike, call_strike])
+    profit = payoff(terminal, call_strike, "call") + payoff(terminal, put_strike, "put") - cost
+    fig = go.Figure(go.Scatter(x=terminal, y=profit, name="만기 순손익", mode="lines"))
+    fig.add_hline(y=0, line_dash="dash", line_color="gray")
+    if lower >= 0:
+        fig.add_vline(x=lower, line_dash="dot")
+    if upper != lower:
+        fig.add_vline(x=upper, line_dash="dot")
+    st.plotly_chart(base_layout(fig, "만기 지수", "순손익 (p)"), use_container_width=True)
+    st.caption("순손익은 콜·풋의 만기 지급액 합계에서 매수 프리미엄을 뺀 값입니다. 수수료는 제외합니다.")
+
+
+if st.sidebar.radio("분석 화면", ["가격모형 비교", "전략 손익"], key="analysis_screen") == "전략 손익":
+    show_strategy()
+    st.stop()
+
+
 # ---------------------------------------------------------------
 # 사이드바: 옵션 조건
 # ---------------------------------------------------------------
 with st.sidebar:
     st.header("종목 불러오기")
-    listing, listing_src = cached_listing()
     query = st.text_input("종목명 또는 코드", key="query", placeholder="예: 삼성전자, 005930")
-    matches = find_in_listing(query, listing).head(30) if query else listing.iloc[0:0]
+    if query:
+        listing, listing_src = cached_listing()
+        matches = find_in_listing(query, listing).head(30)
+        st.caption(listing_src)
+    else:
+        matches = pd.DataFrame()
     if query and matches.empty:
         st.caption("검색 결과가 없습니다. 6자리 종목코드로도 검색해 보세요.")
     if not matches.empty:
@@ -133,7 +222,6 @@ with st.sidebar:
         st.text_input("ECOS API 키 (선택)", key="ecos_key", type="password",
                       help="한국은행 ECOS에서 무료로 발급. 비워 두면 공개 sample 키로 시도하고, 실패하면 직접 입력합니다.")
         st.button("불러와서 채우기", type="primary", on_click=apply_stock, args=rows[pick])
-    st.caption(listing_src)
     if st.session_state.get("stock"):
         st.button("예시 값으로 되돌리기", on_click=clear_stock)
 

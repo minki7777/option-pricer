@@ -14,7 +14,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from market_data import (close_on, fetch_deribit_chain, fetch_krx_options, fetch_listing, fetch_live_quote,
+from market_data import (CRYPTO_NAMES, close_on, fetch_deribit_chain, fetch_krx_options, fetch_listing, fetch_live_quote,
                          fetch_us_chain, fetch_us_expiries, find_in_listing, is_any_index, is_crypto, is_index, is_us,
                          load_stock,
                          parse_market_quotes, round_strike, second_thursday)
@@ -382,22 +382,30 @@ if st.sidebar.radio("분석 화면", ["가격모형 비교", "전략 손익"], k
 # ---------------------------------------------------------------
 with st.sidebar:
     st.header("종목 불러오기")
-    query = st.text_input("종목명 또는 코드", key="query", placeholder="예: 코스피200, 삼성전자, AAPL, BTC, ETH")
-    if query.strip():
-        listing, listing_src = cached_listing()
-        matches = find_in_listing(query, listing).head(30)
-        st.caption(listing_src)
+    category = st.radio("자산 유형", ["주식·지수", "코인"], horizontal=True,
+                        key="asset_category", on_change=clear_stock)
+    if category == "코인":
+        coin = st.selectbox("코인 선택", list(CRYPTO_NAMES), format_func=CRYPTO_NAMES.get)
+        st.button("코인 불러오기", type="primary", on_click=apply_stock,
+                  args=(coin, CRYPTO_NAMES[coin], "CRYPTO"))
     else:
-        matches = pd.DataFrame()
-    if query and matches.empty:
-        st.caption("검색 결과가 없습니다. 6자리 종목코드로도 검색해 보세요.")
-    if not matches.empty:
-        rows = list(matches[["Code", "Name", "Market"]].itertuples(index=False, name=None))
-        pick = st.selectbox("종목 선택", options=range(len(rows)),
-                            format_func=lambda i, rows=rows: f"{rows[i][1]} ({rows[i][0]}, {rows[i][2]})")
-        st.text_input("ECOS API 키 (선택)", key="ecos_key", type="password",
-                      help="한국은행 ECOS에서 무료로 발급. 비워 두면 공개 sample 키로 시도하고, 실패하면 직접 입력합니다.")
-        st.button("불러와서 채우기", type="primary", on_click=apply_stock, args=rows[pick])
+        query = st.text_input("종목명 또는 코드", key="query", placeholder="예: 코스피200, 삼성전자, AAPL")
+        if query.strip():
+            listing, listing_src = cached_listing()
+            matches = find_in_listing(query, listing)
+            matches = matches[matches["Market"] != "CRYPTO"].head(30)
+            st.caption(listing_src)
+        else:
+            matches = pd.DataFrame()
+        if query and matches.empty:
+            st.caption("검색 결과가 없습니다. 6자리 종목코드로도 검색해 보세요.")
+        if not matches.empty:
+            rows = list(matches[["Code", "Name", "Market"]].itertuples(index=False, name=None))
+            pick = st.selectbox("종목 선택", options=range(len(rows)),
+                                format_func=lambda i, rows=rows: f"{rows[i][1]} ({rows[i][0]}, {rows[i][2]})")
+            st.text_input("ECOS API 키 (선택)", key="ecos_key", type="password",
+                          help="한국은행 ECOS에서 무료로 발급. 비워 두면 공개 sample 키로 시도하고, 실패하면 직접 입력합니다.")
+            st.button("불러와서 채우기", type="primary", on_click=apply_stock, args=rows[pick])
     if st.session_state.get("stock"):
         st.toggle("실시간 시세 반영", key="live", on_change=live_toggled,
                   help="켜 두면 현재가를 주기적으로 다시 받아 모든 계산을 새로 합니다. 장 마감 후에는 마지막 체결가가 유지됩니다.")
@@ -482,7 +490,8 @@ if st.session_state.get("load_error"):
 stock = st.session_state.get("stock")
 if stock:
     with st.container(border=True):
-        st.subheader(f"{stock['name']} ({stock['code']}) 기준 옵션")
+        stock_label = stock["name"] if is_crypto(stock["market"]) else f"{stock['name']} ({stock['code']})"
+        st.subheader(f"{stock_label} 기준 옵션")
         m1, m2, m3, m4 = st.columns(4)
         if live:
             m1.metric("현재 지수 (실시간)" if index_loaded() else "현재 가격 (실시간)" if is_crypto(loaded_market())
@@ -491,8 +500,13 @@ if stock:
         else:
             m1.metric("현재 지수" if index_loaded() else "현재 가격" if is_crypto(stock["market"]) else "현재 주가",
                       px(stock["price"]))
-            when = (f"{stock['price_time']:%Y-%m-%d %H:%M} 체결" if stock.get("price_time")
-                    else f"{stock['asof']:%Y-%m-%d} 종가")
+            if is_crypto(stock["market"]) and stock.get("price_time"):
+                basis = "체결" if stock["price_source"].startswith("Coinbase") else "조회"
+                when = f"{stock['price_time']:%Y-%m-%d %H:%M} KST {basis}"
+            else:
+                when = (f"{stock['price_time']:%Y-%m-%d %H:%M} 체결" if stock.get("price_time")
+                        else f"{stock['asof']:%Y-%m-%d} 일봉" if is_crypto(stock["market"])
+                        else f"{stock['asof']:%Y-%m-%d} 종가")
             m1.caption(f"{when} · {stock['price_source']}")
         if stock.get("q") is not None:
             m2.metric("배당수익률 q", f"{stock['q'] * 100:.2f}%")
@@ -530,11 +544,16 @@ if stock:
 # ---------------------------------------------------------------
 # 실시간 시세: 정해진 주기마다 이 부분만 다시 실행되고, 가격이 바뀌면 전체를 다시 계산
 # ---------------------------------------------------------------
+@st.cache_data(ttl=10, show_spinner=False)
+def cached_crypto_quote(code):
+    return fetch_live_quote(code, "CRYPTO")
+
+
 if live:
     @st.fragment(run_every=st.session_state.get("live_every", 30))
     def live_ticker():
         try:
-            qd = fetch_live_quote(stock["code"], stock["market"])
+            qd = cached_crypto_quote(stock["code"]) if is_crypto(stock["market"]) else fetch_live_quote(stock["code"], stock["market"])
         except Exception as e:  # noqa: BLE001
             st.warning(f"실시간 시세를 가져오지 못했습니다 ({e}). 마지막 값 {px(S)}으로 계산합니다.")
             return
@@ -546,9 +565,12 @@ if live:
         if status:
             parts.append(status)
         if qd.get("time"):
-            parts.append(f"{qd['time']:%H:%M:%S} 체결")
+            time_basis = "KST 조회" if qd["source"] == "Deribit 지수" else "KST 체결" if is_crypto(stock["market"]) else "체결"
+            parts.append(f"{qd['time']:%H:%M:%S} {time_basis}")
         parts.append(f"{qd['source']} · {st.session_state.get('live_every', 30)}초마다 갱신")
         st.markdown("실시간 시세: " + " · ".join(parts))
+        if qd.get("warning"):
+            st.caption(qd["warning"])
         prev = st.session_state.get("live_price")
         if prev is None or abs(qd["price"] - prev) > 1e-9:
             st.session_state["live_price"] = qd["price"]

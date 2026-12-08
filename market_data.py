@@ -375,8 +375,7 @@ def fetch_live_quote(code: str, market: str = "") -> dict:
     실패하면 예외를 그대로 올려서, 화면에서 마지막 값을 유지하도록 한다.
     """
     if is_crypto(market):
-        return {"price": fetch_crypto_index(code), "status": "", "time": dt.datetime.now(), "change_pct": None,
-                "source": "Deribit 지수 (24시간)"}
+        return fetch_crypto_quote(code)
     if is_us(market):
         import yfinance as yf
         fi = yf.Ticker(code).fast_info
@@ -599,6 +598,8 @@ _MONTHS = {m: i for i, m in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN",
 def _deribit(method: str, **params):
     import requests
     resp = requests.get(DERIBIT_URL.format(method=method), params=params, timeout=15)
+    if resp.status_code == 403:
+        raise RuntimeError("Deribit이 이 서버의 요청을 거절했습니다 (HTTP 403).")
     resp.raise_for_status()
     j = resp.json()
     if "error" in j:
@@ -665,7 +666,38 @@ def fetch_deribit_chain(cur: str) -> tuple[pd.DataFrame, float, dt.datetime]:
 
 
 def fetch_crypto_index(cur: str) -> float:
-    return float(_deribit("get_index_price", index_name=f"{cur.lower()}_usd")["index_price"])
+    price = float(_deribit("get_index_price", index_name=f"{cur.lower()}_usd")["index_price"])
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("Deribit 지수가격이 유효하지 않습니다.")
+    return price
+
+
+def fetch_coinbase_spot(cur: str) -> tuple[float, dt.datetime]:
+    """Coinbase Exchange의 USD 현물 마지막 체결가와 시각."""
+    import requests
+
+    if cur not in CRYPTO_NAMES:
+        raise ValueError("지원하는 코인은 BTC와 ETH입니다.")
+    response = requests.get(f"https://api.exchange.coinbase.com/products/{cur}-USD/ticker", timeout=8)
+    response.raise_for_status()
+    ticker = response.json()
+    price = float(ticker["price"])
+    when = dt.datetime.fromisoformat(ticker["time"].replace("Z", "+00:00"))
+    if not math.isfinite(price) or price <= 0 or when.tzinfo is None:
+        raise ValueError("Coinbase 현물 시세 응답이 유효하지 않습니다.")
+    return price, when.astimezone(dt.timezone(dt.timedelta(hours=9)))
+
+
+def fetch_crypto_quote(cur: str) -> dict:
+    quote = {"status": "", "change_pct": None}
+    try:
+        price = fetch_crypto_index(cur)
+    except Exception as error:
+        price, when = fetch_coinbase_spot(cur)
+        return dict(quote, price=price, time=when, source="Coinbase 현물 체결가",
+                    warning=f"Deribit 지수 조회 실패. Coinbase 현물 체결가를 사용합니다. ({error})")
+    return dict(quote, price=price, time=dt.datetime.now(dt.timezone(dt.timedelta(hours=9))),
+                source="Deribit 지수", warning=None)
 
 
 def fetch_crypto_history(cur: str, days: int = 400) -> tuple[pd.Series, str]:
@@ -701,15 +733,17 @@ def _load_crypto(out: dict) -> dict:
     out["sigma"] = compute_hist_vol(close, 365, 365)
     out["vol_table"] = compute_vol_table(close, 365)
     try:
-        out["price"] = fetch_crypto_index(cur)
-        out["price_source"] = "Deribit 지수 (실시간)"
-        out["price_time"] = dt.datetime.now()
-    except Exception as e:  # noqa: BLE001
+        quote = fetch_crypto_quote(cur)
+        out["price"], out["price_source"], out["price_time"] = quote["price"], quote["source"], quote["time"]
+        if quote.get("warning"):
+            out["warnings"].append(quote["warning"])
+        out["asof"] = quote["time"].date()
+    except Exception:
         out["price"] = float(close.iloc[-1])
-        out["price_source"] = f"{src} 마지막 값"
+        out["price_source"] = f"{src} 마지막 일봉"
         out["price_time"] = None
-        out["warnings"].append(f"Deribit 지수를 못 받아 마지막 일봉 값을 썼습니다 ({e}).")
-    out["asof"] = dt.date.today()
+        out["asof"] = close.index[-1].date()
+        out["warnings"].append("Deribit 지수와 Coinbase 현물 시세를 받지 못해 마지막 일봉 값으로 계산합니다.")
     out["market_status"] = "24시간"
     out["q"], out["q_source"] = 0.0, "코인은 배당 없음"
     out["r"], out["r_date"] = 0.0, f"{dt.date.today():%Y%m%d}"

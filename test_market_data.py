@@ -304,3 +304,31 @@ def test_parse_deribit_options_converts_to_usd():
 def test_crypto_vol_uses_365_days():
     s = gbm_close(0.6, n=3000)
     assert _hv(s, 3000, 365) == pytest.approx(_hv(s, 3000, 252) * math.sqrt(365 / 252))
+
+
+def test_crypto_quote_uses_coinbase_when_deribit_is_forbidden(monkeypatch):
+    import market_data
+
+    def forbidden(_):
+        raise RuntimeError("HTTP 403")
+
+    when = dt.datetime(2026, 12, 8, 1, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(market_data, "fetch_crypto_index", forbidden)
+    monkeypatch.setattr(market_data, "fetch_coinbase_spot", lambda _: (100000.0, when))
+    quote = market_data.fetch_live_quote("BTC", "CRYPTO")
+    assert (quote["price"], quote["time"], quote["source"]) == (100000.0, when, "Coinbase 현물 체결가")
+    assert "403" in quote["warning"]
+
+
+def test_crypto_fallback_daily_uses_last_history_date(monkeypatch):
+    import market_data
+
+    def offline(_):
+        raise RuntimeError("시세 조회 실패")
+
+    close = pd.Series([100, 110, 105], index=pd.date_range("2026-12-01", periods=3))
+    monkeypatch.setattr(market_data, "fetch_crypto_history", lambda _: (close, "Yahoo Finance"))
+    monkeypatch.setattr(market_data, "fetch_crypto_quote", offline)
+    data = market_data.load_stock("BTC", "비트코인", "CRYPTO")
+    assert data["asof"] == dt.date(2026, 12, 3)
+    assert data["price"] == 105 and data["price_time"] is None

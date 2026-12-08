@@ -40,6 +40,9 @@ def _d1_d2(S, K, T, r, sigma, q=0.0):
 
 def bs_price(S, K, T, r, sigma, q=0.0, option="call"):
     """블랙-숄즈 유럽형 옵션 가격"""
+    if sigma == 0:
+        forward = S * np.exp((r - q) * T)
+        return np.exp(-r * T) * payoff(forward, K, option)
     d1, d2 = _d1_d2(S, K, T, r, sigma, q)
     if option == "call":
         return S * np.exp(-q * T) * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2)
@@ -205,3 +208,128 @@ def binomial_delta(S, K, T, r, sigma, q=0.0, option="call", steps=200, american=
     up = binomial_price(S + h, K, T, r, sigma, q, option, steps, american)
     dn = binomial_price(S - h, K, T, r, sigma, q, option, steps, american)
     return (up - dn) / (2 * h)
+
+
+# ---------------------------------------------------------------
+# 5. 헤스톤 확률변동성 모형
+#    dS = (r - q) S dt + √v S dW₁
+#    dv = κ(θ - v) dt + ξ √v dW₂,   corr(dW₁, dW₂) = ρ
+#    v0: 현재 분산, theta: 장기 평균 분산, kappa: 평균회귀 속도,
+#    xi: 변동성의 변동성, rho: 주가와 변동성의 상관계수
+# ---------------------------------------------------------------
+from scipy.integrate import quad      # noqa: E402
+from scipy.optimize import brentq     # noqa: E402
+
+
+def heston_cf(u, S, T, r, q, v0, kappa, theta, xi, rho):
+    """ln S_T 의 특성함수 E[exp(iu·ln S_T)] (Albrecher 등의 'little trap' 형태: 수치적으로 안정)"""
+    iu = 1j * u
+    b = kappa - rho * xi * iu
+    d = np.sqrt(b**2 + xi**2 * (iu + u**2))
+    g = (b - d) / (b + d)
+    e = np.exp(-d * T)
+    C = (r - q) * iu * T + kappa * theta / xi**2 * ((b - d) * T - 2.0 * np.log((1 - g * e) / (1 - g)))
+    D = (b - d) / xi**2 * (1 - e) / (1 - g * e)
+    return np.exp(C + D * v0 + iu * np.log(S))
+
+
+def _heston_probs(S, K, T, r, q, v0, kappa, theta, xi, rho):
+    """P1, P2: 콜 가격 = S·e^(-qT)·P1 - K·e^(-rT)·P2 의 두 확률 (푸리에 역변환 적분)"""
+    lnK = np.log(K)
+    fwd = S * np.exp((r - q) * T)            # = 특성함수(-i)
+    p = (S, T, r, q, v0, kappa, theta, xi, rho)
+
+    def f2(u):
+        return (np.exp(-1j * u * lnK) * heston_cf(u, *p) / (1j * u)).real
+
+    def f1(u):
+        return (np.exp(-1j * u * lnK) * heston_cf(u - 1j, *p) / (1j * u * fwd)).real
+
+    opts = dict(limit=400, epsabs=1e-10, epsrel=1e-10)
+    P1 = 0.5 + quad(f1, 1e-10, np.inf, **opts)[0] / np.pi
+    P2 = 0.5 + quad(f2, 1e-10, np.inf, **opts)[0] / np.pi
+    return P1, P2
+
+
+def heston_price(S, K, T, r, sigma=None, q=0.0, option="call", v0=None, kappa=2.0, theta=None, xi=0.5, rho=-0.7):
+    """
+    헤스톤 유럽형 옵션 가격 (준닫힌해).
+    v0, theta 를 주지 않으면 sigma² 를 쓴다 (블랙-숄즈와 같은 출발점에서 비교하기 위해).
+    """
+    v0 = sigma**2 if v0 is None else v0
+    theta = sigma**2 if theta is None else theta
+    xi = max(xi, 1e-4)
+    P1, P2 = _heston_probs(S, K, T, r, q, v0, kappa, theta, xi, rho)
+    if option == "call":
+        return float(S * np.exp(-q * T) * P1 - K * np.exp(-r * T) * P2)
+    return float(K * np.exp(-r * T) * (1 - P2) - S * np.exp(-q * T) * (1 - P1))
+
+
+def heston_mc(S, K, T, r, sigma=None, q=0.0, option="call", v0=None, kappa=2.0, theta=None, xi=0.5, rho=-0.7,
+              n_paths=50_000, steps_per_year=200, seed=0, antithetic=True):
+    """
+    헤스톤 몬테카를로 (Euler, full truncation: 분산이 음수가 되면 0으로 잘라서 사용).
+    공식과 완전히 다른 방법이라 헤스톤 공식 구현을 독립적으로 검증하는 데 쓴다.
+    반환: (가격, 표준오차)
+    """
+    v0 = sigma**2 if v0 is None else v0
+    theta = sigma**2 if theta is None else theta
+    rng = np.random.default_rng(seed)
+    n_steps = max(int(steps_per_year * T), 20)
+    dt = T / n_steps
+    half = int(n_paths) // 2 if antithetic else int(n_paths)
+    n = 2 * half if antithetic else half
+    lnS = np.full(n, np.log(S))
+    v = np.full(n, v0)
+    for _ in range(n_steps):
+        a1, a2 = rng.standard_normal(half), rng.standard_normal(half)
+        if antithetic:                       # (Z, -Z) 짝: 대조변수 기법
+            a1, a2 = np.concatenate([a1, -a1]), np.concatenate([a2, -a2])
+        z1 = a1
+        z2 = rho * a1 + np.sqrt(1 - rho**2) * a2
+        vp = np.maximum(v, 0.0)
+        lnS += (r - q - 0.5 * vp) * dt + np.sqrt(vp * dt) * z1
+        v = v + kappa * (theta - vp) * dt + xi * np.sqrt(vp * dt) * z2
+    y = np.exp(-r * T) * payoff(np.exp(lnS), K, option)
+    if antithetic:                           # 짝끼리 평균낸 값이 독립 표본
+        y = 0.5 * (y[:half] + y[half:])
+    return float(y.mean()), float(y.std(ddof=1) / np.sqrt(len(y)))
+
+
+def heston_paths(S, T, r, q=0.0, v0=0.04, kappa=2.0, theta=0.04, xi=0.5, rho=-0.7, n_paths=30, n_steps=100, seed=1):
+    """시각화용 헤스톤 주가·변동성 경로"""
+    rng = np.random.default_rng(seed)
+    dt = T / n_steps
+    lnS = np.full((n_paths, n_steps + 1), np.log(S))
+    v = np.full((n_paths, n_steps + 1), v0)
+    for k in range(n_steps):
+        z1 = rng.standard_normal(n_paths)
+        z2 = rho * z1 + np.sqrt(1 - rho**2) * rng.standard_normal(n_paths)
+        vp = np.maximum(v[:, k], 0.0)
+        lnS[:, k + 1] = lnS[:, k] + (r - q - 0.5 * vp) * dt + np.sqrt(vp * dt) * z1
+        v[:, k + 1] = v[:, k] + kappa * (theta - vp) * dt + xi * np.sqrt(vp * dt) * z2
+    return np.linspace(0, T, n_steps + 1), np.exp(lnS), np.sqrt(np.maximum(v, 0))
+
+
+def implied_vol(price, S, K, T, r, q=0.0, option="call"):
+    """시장(또는 다른 모형) 가격을 블랙-숄즈에 넣었을 때 나오는 σ. 범위 밖이면 nan"""
+    lo, hi = 1e-4, 5.0
+    f = lambda s: bs_price(S, K, T, r, s, q, option) - price  # noqa: E731
+    try:
+        if f(lo) * f(hi) > 0:
+            return float("nan")
+        return float(brentq(f, lo, hi, xtol=1e-10))
+    except ValueError:
+        return float("nan")
+
+
+def heston_smile(S, T, r, q, v0, kappa, theta, xi, rho, n=21, width=0.3):
+    """행사가격별 헤스톤 가격 → 블랙-숄즈 내재변동성 (변동성 스마일/스큐)"""
+    Ks = np.linspace(S * (1 - width), S * (1 + width), n)
+    ivs = []
+    for K in Ks:
+        # 외가격 옵션으로 계산하면 수치적으로 더 안정적
+        opt = "put" if K < S else "call"
+        p = heston_price(S, K, T, r, q=q, option=opt, v0=v0, kappa=kappa, theta=theta, xi=xi, rho=rho)
+        ivs.append(implied_vol(p, S, K, T, r, q, opt))
+    return Ks, np.array(ivs)

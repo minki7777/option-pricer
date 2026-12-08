@@ -6,6 +6,7 @@
 실행: streamlit run app.py
 """
 
+import datetime as dt
 import time
 
 import numpy as np
@@ -13,12 +14,16 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from market_data import fetch_listing, find_in_listing, load_stock, round_strike
+from market_data import (close_on, fetch_deribit_chain, fetch_krx_options, fetch_listing, fetch_live_quote,
+                         fetch_us_chain, fetch_us_expiries, find_in_listing, is_any_index, is_crypto, is_index, is_us,
+                         load_stock,
+                         parse_market_quotes, round_strike, second_thursday)
 from models import (
     bs_price, bs_delta,
     binomial_price, binomial_tree, binomial_convergence, binomial_delta,
     mc_price, mc_convergence, mc_sample_paths,
     payoff, put_call_parity_gap,
+    heston_price, heston_mc, heston_smile, implied_vol,
 )
 
 COLORS = {"bs": "#2563eb", "bin": "#ea580c", "mc": "#16a34a", "anti": "#9333ea", "k": "#6b7280"}
@@ -71,6 +76,40 @@ def clamp(x, lo, hi):
     return min(max(x, lo), hi)
 
 
+def loaded_market():
+    stk = st.session_state.get("stock")
+    return stk["market"] if stk else ""
+
+
+def index_loaded():
+    return is_any_index(loaded_market())
+
+
+def px(x):
+    """기초자산 가격 표시: 한국 주식은 원, 미국 주식은 달러, 지수는 포인트"""
+    mk = loaded_market()
+    if is_any_index(mk):
+        return f"{x:,.2f}pt"
+    if is_us(mk) or is_crypto(mk):
+        return f"${x:,.2f}"
+    return f"{x:,.0f}원"
+
+
+def atm_strike(price, market):
+    """등가격 행사가격: 코스피200은 2.5pt, S&P 500은 5pt, 미국 주식은 가격대별 흔한 간격"""
+    if is_index(market):
+        return round(price / 2.5) * 2.5
+    if str(market).upper() == "US_INDEX":
+        return round(price / 5) * 5
+    if is_us(market):
+        step = 0.5 if price < 25 else 1.0 if price < 200 else 5.0
+        return round(price / step) * step
+    if is_crypto(market):
+        step = 1000.0 if price > 20000 else 50.0 if price > 1000 else 1.0
+        return round(price / step) * step
+    return round_strike(price)
+
+
 def apply_stock(code, name, market):
     """'불러와서 채우기' 버튼: 시장 데이터를 받아 사이드바 입력값을 채운다"""
     key = st.session_state.get("ecos_key", "") or ecos_key_from_secrets()
@@ -82,7 +121,11 @@ def apply_stock(code, name, market):
     st.session_state["load_error"] = None
     st.session_state["stock"] = data
     st.session_state["S"] = float(data["price"])
-    st.session_state["K"] = round_strike(float(data["price"]))
+    st.session_state["K"] = float(atm_strike(float(data["price"]), market))
+    reset_market_comparison()
+    st.session_state["live"] = False
+    for key in ("T", "r_pct", "q_pct", "sigma_pct"):
+        st.session_state[key] = DEFAULTS[key]
     if data["sigma"] == data["sigma"]:  # NaN 이 아니면
         st.session_state["sigma_pct"] = round(clamp(data["sigma"] * 100, 5.0, 150.0), 1)
     if data.get("q") is not None:
@@ -91,11 +134,144 @@ def apply_stock(code, name, market):
         st.session_state["r_pct"] = round(clamp(data["r"], 0.0, 10.0), 2)
 
 
+def reset_market_comparison():
+    for key in ("chain", "chain_applied", "mkt_price", "mkt_table", "live_price", "live_quote"):
+        st.session_state.pop(key, None)
+
+
 def clear_stock():
+    reset_market_comparison()
     st.session_state["stock"] = None
+    st.session_state["live"] = False
     st.session_state["load_error"] = None
     for k_, v_ in DEFAULTS.items():
         st.session_state[k_] = v_
+
+
+@st.cache_data(show_spinner=False)
+def cached_heston_mc(S, K, T, r, q, option, hp, seed):
+    return heston_mc(S, K, T, r, q=q, option=option, **dict(hp), n_paths=60_000, steps_per_year=100, seed=seed)
+
+
+@st.cache_data(show_spinner=False)
+def cached_heston_smile(S, T, r, q, hp):
+    return heston_smile(S, T, r, q, **dict(hp))
+
+
+def live_toggled():
+    """실시간 갱신을 켜면 현재 S에서 출발, 끄면 마지막 실시간 가격을 S 입력칸에 남긴다"""
+    if st.session_state.get("live"):
+        st.session_state["live_price"] = float(st.session_state["S"])
+        st.session_state["live_quote"] = None
+    elif st.session_state.get("live_price"):
+        st.session_state["S"] = float(st.session_state["live_price"])
+
+
+@st.cache_data(ttl=3600, show_spinner="KRX 옵션 시세를 불러오는 중...")
+def cached_krx_options(key, name, market):
+    return fetch_krx_options(key, name, market)
+
+
+def krx_key_default():
+    try:
+        return st.secrets.get("KRX_API_KEY", "")
+    except Exception:  # secrets 파일이 없을 때
+        return ""
+
+
+@st.cache_data(ttl=600, show_spinner="Yahoo Finance에서 옵션 만기 목록을 불러오는 중...")
+def cached_us_expiries(code):
+    return fetch_us_expiries(code)
+
+
+@st.cache_data(ttl=300, show_spinner="Yahoo Finance에서 옵션 체인을 불러오는 중...")
+def cached_us_chain(code, expiry):
+    return fetch_us_chain(code, expiry)
+
+
+def days_to_expiry(sub, ch):
+    """만기까지 남은 일수. 코인은 시간 단위까지(만기 UTC 08:00), 나머지는 날짜 차이"""
+    if ch["kind"] == "CRYPTO":
+        secs = (sub["만기시각"].iloc[0] - ch["loaded_at"]).total_seconds()
+        return secs / 86400
+    return max((sub["만기일"].iloc[0] - ch["day"]).days, 1)
+
+
+def load_krx_chain():
+    """'옵션 시세 불러오기' 버튼: 한국은 KRX Open API(전일 종가), 미국은 Yahoo Finance(약 15분 지연)"""
+    stk = st.session_state.get("stock")
+    st.session_state["chain_applied"] = None
+    try:
+        if is_crypto(stk["market"]):
+            df, index_price, asof = fetch_deribit_chain(stk["code"])
+            if df.empty:
+                raise RuntimeError("Deribit에서 옵션을 받지 못했습니다")
+            st.session_state["chain"] = {"kind": "CRYPTO", "df": df, "day": dt.date.today(),
+                                         "svc": "Deribit 호가 스냅샷", "error": None,
+                                         "S0": index_price, "loaded_at": asof}
+        elif is_us(stk["market"]):
+            exps = cached_us_expiries(stk["code"])
+            quote = fetch_live_quote(stk["code"], stk["market"])
+            st.session_state["chain"] = {"kind": "US", "expiries": exps, "day": dt.date.today(),
+                                         "S0": quote["price"], "svc": "Yahoo Finance (약 15분 지연)", "error": None}
+        else:
+            key = st.session_state.get("krx_key", "") or krx_key_default()
+            df, day, svc = cached_krx_options(key, stk["name"], stk["market"])
+            st.session_state["chain"] = {"kind": "KRX", "df": df, "day": day, "svc": f"KRX Open API ({svc})",
+                                         "error": None}
+    except Exception as e:  # noqa: BLE001
+        st.session_state["chain"] = {"error": str(e)}
+
+
+def chain_slice(ch, stk, exp_key, right):
+    """선택한 만기·권리의 옵션 표, 기준 기초자산 가격과 그 날짜"""
+    if ch["kind"] == "US":
+        df = cached_us_chain(stk["code"], exp_key)
+        return df[df["권리"] == right].copy(), float(ch["S0"]), ch["day"]
+    if ch["kind"] == "CRYPTO":
+        df = ch["df"]
+        sub = df[(df["만기월"] == exp_key) & (df["권리"] == right)].copy()
+        return sub, ch["S0"], ch["day"]
+    df = ch["df"]
+    sub = df[(df["만기월"] == exp_key) & (df["권리"] == right)].copy()
+    S0, sday = close_on(stk["close"], ch["day"])
+    return sub, S0, sday
+
+
+def apply_chain(ym, right, include_zero):
+    """선택한 만기·권리의 시세로 사이드바 조건과 비교 입력칸을 채운다"""
+    ch, stk = st.session_state["chain"], st.session_state["stock"]
+    sub, S0, sday = chain_slice(ch, stk, ym, right)
+    sub = sub[sub["종가"] > 0]
+    if ch["kind"] == "CRYPTO":
+        sub = sub[np.isfinite(sub["기초자산(선물)"]) & (sub["기초자산(선물)"] > 0)]
+        if not sub.empty and sub["만기시각"].iloc[0] <= dt.datetime.now(dt.timezone.utc):
+            st.session_state["chain_applied"] = {"error": "이미 만기된 옵션입니다. 옵션 시세를 다시 불러오세요."}
+            return
+    if not include_zero:
+        sub = sub[sub["거래량"] > 0]
+    if ch["kind"] in ("US", "CRYPTO"):       # 행사가격이 매우 많아서 현재가 ±25% 안만 사용
+        sub = sub[(sub["K"] > S0 * 0.75) & (sub["K"] < S0 * 1.25)]
+    if sub.empty:
+        st.session_state["chain_applied"] = {"error": "가격이 있는 행사가격이 없습니다"}
+        return
+    expiry = sub["만기일"].iloc[0]
+    days = days_to_expiry(sub, ch)
+    atm = sub.iloc[int((sub["K"] - S0).abs().argmin())]
+    st.session_state["live"] = False                    # 옵션은 그날 종가이므로 주가도 그날 종가로 고정
+    st.session_state["S"] = float(S0)
+    st.session_state["T"] = days / 365
+    if ch["kind"] == "CRYPTO":
+        st.session_state["r_pct"] = float(np.log(atm["기초자산(선물)"] / S0) / (days / 365) * 100)
+        st.session_state["q_pct"] = 0.0
+    st.session_state["K"] = float(atm["K"])
+    st.session_state["opt_label"] = "콜" if right == "call" else "풋"
+    st.session_state["style_label"] = "유럽형"           # 국내 옵션과 S&P 500(SPX)은 유럽형. 미국 개별주식은 아래 안내 참고
+    st.session_state["mkt_price"] = float(atm["종가"])
+    st.session_state["mkt_table"] = "\n".join(f"{k:g}\t{p:g}" for k, p in zip(sub["K"], sub["종가"]))
+    st.session_state["chain_applied"] = {"day": ch["day"], "sday": sday, "S0": S0, "expiry": expiry, "days": days,
+                                         "right": right, "n": len(sub), "K": float(atm["K"]), "error": None,
+                                         "kind": ch["kind"]}
 
 
 def hex_to_rgba(hex_color, alpha):
@@ -206,8 +382,8 @@ if st.sidebar.radio("분석 화면", ["가격모형 비교", "전략 손익"], k
 # ---------------------------------------------------------------
 with st.sidebar:
     st.header("종목 불러오기")
-    query = st.text_input("종목명 또는 코드", key="query", placeholder="예: 삼성전자, 005930")
-    if query:
+    query = st.text_input("종목명 또는 코드", key="query", placeholder="예: 코스피200, 삼성전자, AAPL, BTC, ETH")
+    if query.strip():
         listing, listing_src = cached_listing()
         matches = find_in_listing(query, listing).head(30)
         st.caption(listing_src)
@@ -218,22 +394,48 @@ with st.sidebar:
     if not matches.empty:
         rows = list(matches[["Code", "Name", "Market"]].itertuples(index=False, name=None))
         pick = st.selectbox("종목 선택", options=range(len(rows)),
-                            format_func=lambda i: f"{rows[i][1]} ({rows[i][0]}, {rows[i][2]})")
+                            format_func=lambda i, rows=rows: f"{rows[i][1]} ({rows[i][0]}, {rows[i][2]})")
         st.text_input("ECOS API 키 (선택)", key="ecos_key", type="password",
                       help="한국은행 ECOS에서 무료로 발급. 비워 두면 공개 sample 키로 시도하고, 실패하면 직접 입력합니다.")
         st.button("불러와서 채우기", type="primary", on_click=apply_stock, args=rows[pick])
     if st.session_state.get("stock"):
+        st.toggle("실시간 시세 반영", key="live", on_change=live_toggled,
+                  help="켜 두면 현재가를 주기적으로 다시 받아 모든 계산을 새로 합니다. 장 마감 후에는 마지막 체결가가 유지됩니다.")
+        if st.session_state.get("live"):
+            st.select_slider("갱신 주기 (초)", options=[15, 30, 60, 120], value=30, key="live_every")
         st.button("예시 값으로 되돌리기", on_click=clear_stock)
+    live = bool(st.session_state.get("stock") and st.session_state.get("live"))
 
     st.header("옵션 조건")
-    option_label = st.radio("옵션 종류", options=["콜", "풋"], horizontal=True)
-    style_label = st.radio("행사 방식", options=["유럽형", "미국형"], horizontal=True)
-    S = st.number_input("현재 주가 S", min_value=1.0, step=1.0, key="S")
+    option_label = st.radio("옵션 종류", options=["콜", "풋"], horizontal=True, key="opt_label")
+    style_label = st.radio("행사 방식", options=["유럽형", "미국형"], horizontal=True, key="style_label")
+    if live:
+        S = float(st.session_state.get("live_price") or st.session_state["S"])
+        st.metric("현재 주가 S (실시간)", f"{S:,.2f}" if index_loaded() else f"{S:,.0f}")
+    else:
+        S = st.number_input("현재 주가 S", min_value=1.0, step=1.0, key="S")
     K = st.number_input("행사가격 K", min_value=1.0, step=1.0, key="K")
-    T = st.slider("만기 T (년)", min_value=0.05, max_value=3.0, step=0.05, key="T")
-    r = st.slider("무위험이자율 r (%)", min_value=0.0, max_value=10.0, step=0.01, key="r_pct") / 100
+    T = st.number_input("만기 T (년)", min_value=0.0, max_value=5.0, step=0.01, format="%.8f", key="T",
+                        help="30일이면 30/365 ≈ 0.082")
+    st.caption(f"= 약 {T * 365:.0f}일")
+    if is_crypto(loaded_market()):
+        r = st.number_input("모형 금리 r (%)", step=0.01, format="%.6f", key="r_pct") / 100
+    else:
+        r = st.slider("무위험이자율 r (%)", min_value=0.0, max_value=10.0, step=0.01, key="r_pct") / 100
     sigma = st.slider("변동성 σ (%)", min_value=5.0, max_value=150.0, step=0.1, key="sigma_pct") / 100
     q = st.slider("배당수익률 q (%)", min_value=0.0, max_value=10.0, step=0.01, key="q_pct") / 100
+
+    with st.expander("헤스톤 모형 설정"):
+        st.caption("헤스톤은 변동성도 무작위로 움직인다고 보는 모형입니다. 기본값은 주식에서 흔히 쓰는 수준입니다.")
+        if st.checkbox("현재·장기 변동성을 위의 σ와 같게", value=True, key="h_link"):
+            h_v0 = h_theta = sigma**2
+        else:
+            h_v0 = (st.slider("현재 변동성 √v₀ (%)", min_value=5.0, max_value=150.0, value=float(round(sigma * 100, 1)), step=0.1) / 100) ** 2
+            h_theta = (st.slider("장기 평균 변동성 √θ (%)", min_value=5.0, max_value=150.0, value=float(round(sigma * 100, 1)), step=0.1) / 100) ** 2
+        h_kappa = st.slider("평균회귀 속도 κ", min_value=0.1, max_value=10.0, value=2.0, step=0.1, help="변동성이 장기 평균으로 돌아가는 속도")
+        h_xi = st.slider("변동성의 변동성 ξ", min_value=0.01, max_value=2.0, value=0.5, step=0.01, help="0에 가까우면 블랙-숄즈와 같아집니다")
+        h_rho = st.slider("주가·변동성 상관계수 ρ", min_value=-0.99, max_value=0.99, value=-0.7, step=0.01,
+                          help="음수면 주가가 떨어질 때 변동성이 커집니다 (주식시장에서 흔한 현상)")
 
     st.header("계산 설정")
     steps = st.slider("이항모형 단계 수 N", min_value=1, max_value=1000, value=200)
@@ -245,9 +447,15 @@ with st.sidebar:
     antithetic = st.checkbox("대조변수 기법 사용 (Z와 −Z를 짝지어 뽑기)", value=True)
     seed = int(st.number_input("난수 시드", min_value=0, max_value=9999, value=42, step=1))
 
+if T <= 0:
+    st.info("만기는 0보다 큰 값으로 설정하세요.")
+    st.stop()
+
 option = "call" if option_label == "콜" else "put"
 american = style_label == "미국형"
 args = dict(S=S, K=K, T=T, r=r, sigma=sigma, q=q)
+HP = dict(v0=h_v0, kappa=h_kappa, theta=h_theta, xi=h_xi, rho=h_rho)
+HP_KEY = tuple(sorted(HP.items()))      # 캐시용
 dec = 2 if S >= 1000 else 4          # 주가가 큰 한국 종목은 소수 둘째 자리까지만
 
 
@@ -261,7 +469,8 @@ st.title("📈 옵션 가격결정 비교기")
 st.markdown(
     "**미래 주가는 아무도 모르는데, 옵션 가격은 어떻게 하나로 정해질까?**  \n"
     "전혀 다른 세 가지 방법 — **블랙-숄즈**(공식), **이항모형**(동전 던지기 나무), "
-    "**몬테카를로**(미래를 수만 번 시뮬레이션) — 으로 계산해 보고 같은 답이 나오는지 확인합니다."
+    "**몬테카를로**(미래를 수만 번 시뮬레이션) — 으로 계산해 보고 같은 답이 나오는지 확인합니다. "
+    "실무에서 쓰는 **헤스톤 모형**(변동성도 움직이는 모형)과도 비교합니다."
 )
 
 # ---------------------------------------------------------------
@@ -275,23 +484,31 @@ if stock:
     with st.container(border=True):
         st.subheader(f"{stock['name']} ({stock['code']}) 기준 옵션")
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("현재 주가", f"{stock['price']:,.0f}원")
-        m1.caption(f"{stock['asof']:%Y-%m-%d} 종가 · {stock['price_source']}")
+        if live:
+            m1.metric("현재 지수 (실시간)" if index_loaded() else "현재 가격 (실시간)" if is_crypto(loaded_market())
+                      else "현재 주가 (실시간)", px(S))
+            m1.caption("아래 실시간 시세 줄 참고")
+        else:
+            m1.metric("현재 지수" if index_loaded() else "현재 가격" if is_crypto(stock["market"]) else "현재 주가",
+                      px(stock["price"]))
+            when = (f"{stock['price_time']:%Y-%m-%d %H:%M} 체결" if stock.get("price_time")
+                    else f"{stock['asof']:%Y-%m-%d} 종가")
+            m1.caption(f"{when} · {stock['price_source']}")
         if stock.get("q") is not None:
             m2.metric("배당수익률 q", f"{stock['q'] * 100:.2f}%")
-            m2.caption("최근 1년 주당배당금 합계 ÷ 현재가")
+            m2.caption(stock.get("q_source") if is_crypto(stock["market"]) else "최근 1년 주당배당금 합계 ÷ 현재가")
         else:
             m2.metric("배당수익률 q", "직접 입력")
         if stock.get("r") is not None:
             m3.metric("무위험이자율 r", f"{stock['r']:.2f}%")
-            m3.caption(f"국고채 3년 · {stock['r_date'][:4]}-{stock['r_date'][4:6]}-{stock['r_date'][6:]} · 한국은행 ECOS")
+            m3.caption(f"{stock.get('r_source', '')} · {stock['r_date'][:4]}-{stock['r_date'][4:6]}-{stock['r_date'][6:]}")
         else:
             m3.metric("무위험이자율 r", "직접 입력")
         m4.metric("변동성 σ (추정)", f"{stock['sigma'] * 100:.1f}%")
-        m4.caption("과거 1년 일별 수익률로 추정")
+        m4.caption(f"과거 1년 일별 수익률로 추정 · {stock.get('history_source', '')}")
         for w in stock.get("warnings", []):
             st.warning(w)
-        st.caption(f"행사가격은 현재가에 가까운 {round_strike(stock['price']):,.0f}원(등가격)으로 자동 설정했습니다. "
+        st.caption(f"행사가격은 현재가에 가까운 {px(atm_strike(stock['price'], stock['market']))}(등가격)으로 자동 설정했습니다. "
                    "만기와 행사가격은 사이드바에서 정하세요.")
 
         with st.expander("변동성 σ만 '검색'이 안 되는 이유"):
@@ -310,7 +527,36 @@ if stock:
             st.dataframe(vt, hide_index=True)
             st.line_chart(stock["close"].rename("종가"), height=220)
 
-tab1, tab2, tab3, tab4 = st.tabs(["① 가격 비교", "② 수렴 과정", "③ 원리 보기", "④ 델타"])
+# ---------------------------------------------------------------
+# 실시간 시세: 정해진 주기마다 이 부분만 다시 실행되고, 가격이 바뀌면 전체를 다시 계산
+# ---------------------------------------------------------------
+if live:
+    @st.fragment(run_every=st.session_state.get("live_every", 30))
+    def live_ticker():
+        try:
+            qd = fetch_live_quote(stock["code"], stock["market"])
+        except Exception as e:  # noqa: BLE001
+            st.warning(f"실시간 시세를 가져오지 못했습니다 ({e}). 마지막 값 {px(S)}으로 계산합니다.")
+            return
+        st.session_state["live_quote"] = qd
+        status = {"OPEN": "장중", "CLOSE": "장 마감 · 마지막 체결가"}.get(qd["status"], "")
+        parts = [f"**{px(qd['price'])}**"]
+        if qd.get("change_pct") is not None:
+            parts.append(f"전일 대비 {qd['change_pct']:+.2f}%")
+        if status:
+            parts.append(status)
+        if qd.get("time"):
+            parts.append(f"{qd['time']:%H:%M:%S} 체결")
+        parts.append(f"{qd['source']} · {st.session_state.get('live_every', 30)}초마다 갱신")
+        st.markdown("실시간 시세: " + " · ".join(parts))
+        prev = st.session_state.get("live_price")
+        if prev is None or abs(qd["price"] - prev) > 1e-9:
+            st.session_state["live_price"] = qd["price"]
+            st.rerun()          # 가격이 바뀌었으면 모든 탭을 새 가격으로 다시 계산
+
+    live_ticker()
+
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["① 가격 비교", "② 수렴 과정", "③ 원리 보기", "④ 델타", "⑤ 시장가격과 비교"])
 
 # ===============================================================
 # ① 가격 비교
@@ -331,7 +577,11 @@ with tab1:
         p_mc, se_mc = mc_price(**args, option=option, n_paths=n_paths, antithetic=antithetic, seed=seed)
     t_mc = time.perf_counter() - t0
 
-    c1, c2, c3 = st.columns(3)
+    t0 = time.perf_counter()
+    p_h = None if american else heston_price(S, K, T, r, q=q, option=option, **HP)
+    t_h = time.perf_counter() - t0
+
+    c1, c2, c3, c4 = st.columns(4)
     with c1:
         st.metric("블랙-숄즈", NA if p_bs is None else fmt(p_bs))
         st.caption("유럽형 전용 공식" if american else f"계산 시간 {t_bs * 1000:.2f} ms")
@@ -355,6 +605,14 @@ with tab1:
             if p_mc is None
             else f"95% 신뢰구간 ±{1.96 * se_mc:.4f} · 계산 시간 {t_mc * 1000:.1f} ms"
         )
+    with c4:
+        st.metric(
+            "헤스톤 (확률변동성)",
+            NA if p_h is None else fmt(p_h),
+            delta=None if (p_h is None or p_bs is None) else f"BS 대비 {p_h - p_bs:+,.{dec}f}",
+            delta_color="off",
+        )
+        st.caption("유럽형만 계산" if p_h is None else f"다른 모형이라 차이가 나는 게 정상 · {t_h * 1000:.1f} ms")
 
     if american:
         st.info(
@@ -379,8 +637,11 @@ with tab1:
         p_bin2 = binomial_price(**args, option="put", steps=steps)
         c_mc, _ = mc_price(**args, option="call", n_paths=n_paths, antithetic=antithetic, seed=seed)
         p_mc2, _ = mc_price(**args, option="put", n_paths=n_paths, antithetic=antithetic, seed=seed)
+        c_h = heston_price(S, K, T, r, q=q, option="call", **HP)
+        p_h2 = heston_price(S, K, T, r, q=q, option="put", **HP)
         rows = []
-        for name, c, p in [("블랙-숄즈", c_bs, p_bs2), ("이항모형", c_bin, p_bin2), ("몬테카를로", c_mc, p_mc2)]:
+        for name, c, p in [("블랙-숄즈", c_bs, p_bs2), ("이항모형", c_bin, p_bin2), ("몬테카를로", c_mc, p_mc2),
+                           ("헤스톤", c_h, p_h2)]:
             rows.append({
                 "방법": name,
                 "콜 C": round(c, 4),
@@ -390,14 +651,44 @@ with tab1:
                 "차이": f"{put_call_parity_gap(c, p, S, K, T, r, q):.2e}",
             })
         st.dataframe(pd.DataFrame(rows), hide_index=True)
-        st.caption("블랙-숄즈와 이항모형은 차이가 사실상 0, 몬테카를로는 무작위 오차만큼 차이가 납니다.")
+        st.caption(
+            "블랙-숄즈와 이항모형은 차이가 사실상 0, 몬테카를로는 무작위 오차만큼 차이가 납니다. "
+            "헤스톤은 콜·풋 가격 자체는 블랙-숄즈와 다르지만 C − P는 똑같이 나옵니다. "
+            "풋콜패리티는 어떤 모형을 쓰든 성립해야 하는 무차익 조건이기 때문입니다."
+        )
 
-    with st.expander("세 방법 한 줄 요약"):
+        st.subheader("헤스톤 모형: 변동성도 움직인다면")
+        h_mc, h_se = cached_heston_mc(S, K, T, r, q, option, HP_KEY, seed)
+        hc1, hc2, hc3 = st.columns(3)
+        hc1.metric("헤스톤 공식 (푸리에 적분)", fmt(p_h))
+        hc2.metric("헤스톤 몬테카를로 (6만 경로)", fmt(h_mc), delta=f"±{1.96 * h_se:,.{dec}f} (95%)", delta_color="off")
+        hc3.metric("블랙-숄즈와의 차이", f"{p_h - p_bs:+,.{dec}f}")
+        st.caption(
+            "공식과 시뮬레이션이라는 전혀 다른 두 방법이 신뢰구간 안에서 같은 값을 내므로 헤스톤 계산도 검증됩니다. "
+            "블랙-숄즈 몬테카를로에서 '변동성도 함께 시뮬레이션'하도록 한 줄만 바꾸면 되는 것이 몬테카를로의 장점입니다."
+        )
+
+        Ks, ivs = cached_heston_smile(S, T, r, q, HP_KEY)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=Ks, y=ivs * 100, mode="lines+markers", name="헤스톤 가격의 내재변동성",
+                                 line=dict(color=COLORS["anti"], width=2), marker=dict(size=5)))
+        fig.add_hline(y=sigma * 100, line_dash="dash", line_color=COLORS["bs"],
+                      annotation_text=f"블랙-숄즈: 모든 행사가격에서 σ = {sigma * 100:.1f}%", annotation_position="top right")
+        fig.add_vline(x=S, line_dash="dot", line_color=COLORS["k"], annotation_text="현재 주가")
+        st.plotly_chart(base_layout(fig, "행사가격 K", "내재변동성 (%)", height=360))
+        st.caption(
+            "헤스톤 가격을 블랙-숄즈 공식에 거꾸로 넣어 σ를 구하면 행사가격마다 다른 값이 나옵니다(변동성 스마일·스큐). "
+            "실제 시장 옵션 가격도 이런 모양을 보이는데, σ가 하나뿐인 블랙-숄즈로는 설명할 수 없어서 실무에서 헤스톤 같은 모형을 씁니다. "
+            "사이드바에서 ρ를 0으로, ξ를 0.01로 바꾸면 곡선이 평평해지며 블랙-숄즈와 같아집니다."
+        )
+
+    with st.expander("네 방법 한 줄 요약"):
         st.markdown(
             "- **블랙-숄즈**: 주가가 연속적으로 무작위하게 움직인다고 보고 유도한 닫힌 공식. 가장 빠르고 정확하지만 유럽형에만 쓸 수 있음\n"
             "- **이항모형**: 주가가 한 기간마다 오르거나 내린다고 보고 나무를 그린 뒤, 만기에서부터 거꾸로 가치를 계산. 단계를 잘게 쪼갤수록 블랙-숄즈에 가까워짐\n"
-            "- **몬테카를로**: 미래 주가를 수만 번 무작위로 만들어 보고, 그때의 옵션 수익을 평균 내서 현재가치로 할인. 경로가 많을수록 정확해짐\n\n"
-            "세 방법 모두 **위험중립 세계**(모든 자산의 기대수익률 = 무위험이자율)를 가정한다는 점이 공통점입니다."
+            "- **몬테카를로**: 미래 주가를 수만 번 무작위로 만들어 보고, 그때의 옵션 수익을 평균 내서 현재가치로 할인. 경로가 많을수록 정확해짐\n"
+            "- **헤스톤**: 위 세 방법은 같은 가정(σ 일정)을 다르게 푼 것이고, 헤스톤은 가정 자체를 바꿔 변동성도 무작위로 움직이게 한 모형. 실무에서 쓰는 확률변동성 모형의 대표\n\n"
+            "네 방법 모두 **위험중립 세계**(모든 자산의 기대수익률 = 무위험이자율)를 가정한다는 점이 공통점입니다."
         )
 
 # ===============================================================
@@ -528,7 +819,7 @@ with tab3:
 # ④ 델타
 # ===============================================================
 with tab4:
-    st.subheader("델타: 주가가 1원 오르면 옵션 가격은 얼마나 오를까?")
+    st.subheader("델타: 주가가 1만큼 오르면 옵션 가격은 얼마나 오를까?")
     st.markdown(
         "델타는 옵션을 헤지할 때 필요한 주식 수이기도 합니다. "
         "예를 들어 델타가 0.6인 콜옵션 1개를 팔았다면, 주식 0.6주를 사 두면 작은 주가 변동에는 손익이 상쇄됩니다."
@@ -557,6 +848,270 @@ with tab4:
     c1, c2 = st.columns(2)
     c1.metric("블랙-숄즈 델타 (공식)", NA if american else f"{d_bs:.4f}")
     c2.metric("이항모형 델타 (주가를 살짝 움직여 계산)", f"{d_bin:.4f}")
+
+# ===============================================================
+# ⑤ 시장가격과 비교
+# ===============================================================
+with tab5:
+    st.subheader("옵션 시세 불러오기")
+    if not stock:
+        st.info("먼저 사이드바에서 종목이나 지수를 불러오세요. 한국은 **코스피200**·삼성전자 등, 미국은 **AAPL**·**S&P500** 등, "
+                "코인은 **BTC**·**ETH**를 검색하면 됩니다. 그 기초자산의 옵션 시세를 가져옵니다.")
+    else:
+        us_mode = is_us(stock["market"])
+        crypto_mode = is_crypto(stock["market"])
+        want_kind = "CRYPTO" if crypto_mode else "US" if us_mode else "KRX"
+        if crypto_mode:
+            st.markdown(
+                f"**{stock['name']}** 옵션을 Deribit 공개 API에서 조회합니다. "
+                "조회 시점의 지수가격으로 프리미엄을 달러로 환산합니다."
+            )
+            st.button("Deribit에서 코인 옵션 시세 불러오기", on_click=load_krx_chain)
+        elif us_mode:
+            st.markdown(
+                f"**{stock['name']}** 옵션 체인을 Yahoo Finance에서 받아옵니다. **인증키가 필요 없고**, 약 15분 지연 시세입니다. "
+                "가격은 매수·매도 호가의 중간값(호가가 없으면 마지막 체결가)을 씁니다."
+            )
+            st.button("Yahoo Finance에서 옵션 시세 불러오기", on_click=load_krx_chain)
+        else:
+            st.markdown(
+                f"**{stock['name']}** 옵션의 행사가격별 종가를 KRX Open API(무료, 인증키 필요)에서 받아옵니다. "
+                "전 영업일 장 마감 기준이며, 거래가 적은 행사가격도 포함할 수 있습니다."
+            )
+            st.text_input("KRX Open API 인증키", key="krx_key", type="password",
+                          help="openapi.krx.co.kr 가입 → 인증키 신청 → 파생상품 '옵션 일별매매정보'(주식옵션이면 '주식옵션 일별매매정보')"
+                               " 서비스 이용신청. 배포 사이트에서는 Secrets에 KRX_API_KEY로 넣어도 됩니다.")
+            st.button("KRX 옵션 시세 불러오기", on_click=load_krx_chain)
+        ch = st.session_state.get("chain")
+        if ch and not ch.get("error") and ch.get("kind") != want_kind:
+            ch = None                         # 다른 시장의 체인이 남아 있으면 숨김
+        if ch and ch.get("error"):
+            st.error(f"옵션 시세를 불러오지 못했습니다: {ch['error']}  \n아래에 시장가격을 직접 입력해도 비교할 수 있습니다.")
+        elif ch:
+            cc1, cc2, cc3 = st.columns(3)
+            if ch["kind"] == "CRYPTO":
+                cdf = ch["df"]
+                st.caption(f"{ch['loaded_at'] + dt.timedelta(hours=9):%Y-%m-%d %H:%M} KST 조회 · {ch['svc']} · 옵션 {len(cdf)}종목 · "
+                           "다시 누르면 최신 시세로 갱신")
+                exp_opts = list(dict.fromkeys(cdf["만기월"]))       # 만기 시각 순
+
+                def exp_label(e):
+                    t = cdf.loc[cdf["만기월"] == e, "만기시각"].iloc[0]
+                    hrs = (t - dt.datetime.now(dt.timezone.utc)).total_seconds() / 3600
+                    left = f"{hrs:.0f}시간 남음" if hrs < 48 else f"{hrs / 24:.0f}일 남음"
+                    kst = t + dt.timedelta(hours=9)
+                    return f"{kst:%Y-%m-%d %H:%M} KST ({left})"
+            elif ch["kind"] == "US":
+                st.caption(f"{ch['day']:%Y-%m-%d} · {ch['svc']} · 불러올 때 기초자산 {px(ch['S0'])} · 만기 {len(ch['expiries'])}개")
+                exp_opts = ch["expiries"]
+
+                def exp_label(e):
+                    d = dt.date.fromisoformat(e)
+                    return f"{d:%Y-%m-%d} ({(d - ch['day']).days}일 남음)"
+            else:
+                cdf = ch["df"]
+                st.caption(f"{ch['day']:%Y-%m-%d} 종가 기준 · {ch['svc']} · 월물 옵션 {len(cdf)}종목")
+                exp_opts = sorted(cdf["만기월"].unique())
+
+                def exp_label(y):
+                    return f"{y[:4]}년 {int(y[4:])}월물 (최종거래일 {second_thursday(int(y[:4]), int(y[4:])):%m/%d})"
+            ym = cc1.selectbox("만기", options=exp_opts, key="chain_exp", format_func=exp_label)
+            right_lbl = cc2.radio("권리", options=["콜", "풋"], horizontal=True, key="chain_right")
+            incl0 = cc3.checkbox("거래량 0인 행사가격도 포함", value=True, key="chain_zero")
+            right = "call" if right_lbl == "콜" else "put"
+            try:
+                sub, S0, sday = chain_slice(ch, stock, ym, right)
+            except Exception as e:  # noqa: BLE001
+                st.error(f"이 만기의 옵션 시세를 불러오지 못했습니다: {e}")
+                sub, S0, sday = pd.DataFrame(), S, ch["day"]
+            if not sub.empty:
+                if not incl0:
+                    sub = sub[sub["거래량"] > 0]
+                if ch["kind"] in ("US", "CRYPTO"):
+                    sub = sub[(sub["K"] > S0 * 0.75) & (sub["K"] < S0 * 1.25)]
+            if sub.empty:
+                st.info("조건에 맞는 행사가격이 없습니다.")
+            else:
+                days_c = days_to_expiry(sub, ch)
+                T_c = days_c / 365
+                if ch["kind"] == "CRYPTO":
+                    forwards = sub["기초자산(선물)"].where(sub["기초자산(선물)"] > 0)
+                    rates = np.log(forwards / S0) / T_c
+                    sub["우리 계산 내재변동성"] = [
+                        implied_vol(p, S0, k, T_c, rate, 0.0, right)
+                        if p > 0 and np.isfinite(rate) else np.nan
+                        for k, p, rate in zip(sub["K"], sub["마크가격 (USD)"], rates)
+                    ]
+                else:
+                    sub["우리 계산 내재변동성"] = [
+                        implied_vol(p, S0, k, T_c, r, q, right) if p > 0 else np.nan
+                        for k, p in zip(sub["K"], sub["종가"])
+                    ]
+                src_iv = {"US": "Yahoo 내재변동성", "CRYPTO": "Deribit 내재변동성"}.get(ch["kind"], "KRX 내재변동성")
+                cols = {
+                    "행사가격": sub["K"].map(lambda x: f"{x:,.2f}" if (index_loaded() or us_mode or crypto_mode) else f"{x:,.0f}"),
+                    {"US": "가격 (중간호가)", "CRYPTO": "가격 (USD)"}.get(ch["kind"], "종가"):
+                        sub["종가"].map(lambda x: "-" if np.isnan(x) else f"{x:,.2f}"),
+                }
+                if ch["kind"] == "CRYPTO":
+                    cols[f"{stock['code']} 단위"] = [f"{c:.4f} ({b})" for c, b in zip(sub["코인 단위 가격"], sub["가격 기준"])]
+                if ch["kind"] in ("US", "CRYPTO"):
+                    cols["매수호가 / 매도호가 (USD)"] = [
+                        " / ".join(f"{v:,.2f}" if v > 0 else "–" for v in (bid, ask))
+                        for bid, ask in zip(sub["매수호가"], sub["매도호가"])
+                    ]
+                cols.update({
+                    "거래량": sub["거래량"].map(lambda x: "-" if np.isnan(x) else f"{x:,.0f}"),
+                    "미결제": sub["미결제"].map(lambda x: "-" if np.isnan(x) else f"{x:,.0f}"),
+                    src_iv: sub["제공 내재변동성"].map(lambda x: "-" if np.isnan(x) else f"{x * 100:.1f}%"),
+                    "우리 계산 내재변동성": sub["우리 계산 내재변동성"].map(lambda x: "-" if np.isnan(x) else f"{x * 100:.1f}%"),
+                })
+                view = pd.DataFrame(cols)
+                st.dataframe(view, hide_index=True, height=min(420, 38 + 35 * len(view)))
+                if ch["kind"] == "CRYPTO":
+                    basis = f"마크가격, 조회 지수({px(S0)}), 계약별 선도가격에서 구한 금리와 "
+                    left_txt = f"{days_c * 24:.0f}시간" if days_c < 2 else f"{days_c:.1f}일"
+                else:
+                    when = "불러올 때" if ch["kind"] == "US" else f"같은 날({sday:%m/%d})"
+                    basis = f"{when} 기초자산 가격({px(S0)})과 사이드바의 r·q, "
+                    left_txt = f"{days_c:.0f}일"
+                st.caption(
+                    f"'우리 계산 내재변동성'은 {basis}만기까지 남은 기간({left_txt})을 넣어 "
+                    f"블랙-숄즈를 거꾸로 풀어 구했습니다. 조회 시차와 입력 가정에 따라 제공 IV와 차이가 날 수 있습니다."
+                    + (" 미국 개별주식 옵션은 미국형이라 블랙-숄즈 내재변동성은 근사치입니다(배당 없는 콜은 유럽형과 같음)."
+                       if (us_mode and not index_loaded()) else "")
+                    + (" 행사가격이 많아서 현재가 ±25% 안만 보여줍니다." if (us_mode or crypto_mode) else "")
+                    + (" 코인 옵션은 24시간 거래되고, 만기는 UTC 08:00(한국 오후 5시)입니다." if crypto_mode else "")
+                )
+                st.button("이 만기·권리로 아래 비교에 적용", type="primary", on_click=apply_chain, args=(ym, right, incl0))
+        ap = st.session_state.get("chain_applied")
+        if ap and ap.get("error"):
+            st.warning(ap["error"])
+        elif ap and ap.get("kind") == "CRYPTO":
+            st.success(
+                f"조회 지수 {px(ap['S0'])}와 등가격 근처 계약의 선도-지수 괴리에서 구한 금리를 적용했습니다. "
+                f"조회 시점 기준 만기까지 {ap['days']:.1f}일, "
+                f"행사가격 {ap['K']:,g}(등가격 근처), 행사가격 {ap['n']}개를 아래 스마일 비교에 넣었습니다."
+            )
+        elif ap and ap.get("kind") == "US":
+            st.success(
+                f"적용했습니다. 옵션 시세를 불러온 시점의 기초자산 가격 {px(ap['S0'])}으로 맞추고 실시간 시세는 껐습니다. "
+                f"만기 {ap['days']}일({ap['expiry']:%Y-%m-%d}), 행사가격 {ap['K']:,g}(등가격 근처), "
+                f"행사가격 {ap['n']}개를 아래 스마일 비교에 넣었습니다."
+                + (" 미국 개별주식 옵션은 미국형이지만, 스마일 비교를 위해 유럽형으로 계산합니다. 사이드바에서 미국형으로 바꾸면 "
+                   "이항모형으로 조기행사 가치까지 반영한 가격을 볼 수 있습니다." if not index_loaded() else "")
+            )
+        elif ap:
+            st.success(
+                f"적용했습니다. 옵션 가격이 {ap['day']:%Y-%m-%d} 종가라서 기초자산도 같은 날 종가 {px(ap['S0'])}로 맞추고 "
+                f"실시간 시세는 껐습니다. 만기 {ap['days']}일(최종거래일 {ap['expiry']:%m/%d}), "
+                f"행사가격 {ap['K']:,g}(등가격 근처), 행사가격 {ap['n']}개를 아래 스마일 비교에 넣었습니다."
+            )
+    st.divider()
+
+    kind_txt = f"{'미국형' if american else '유럽형'} {'콜' if option == 'call' else '풋'}"
+    st.subheader("실제 시장 옵션 가격과 이론가 비교")
+    st.markdown(
+        "위에서 불러와 적용하거나, 증권사 앱(HTS·MTS)·KRX 정보데이터시스템에서 본 가격을 직접 입력하세요. "
+        f"지금 사이드바 조건(**{kind_txt}**, 행사가격 **{K:,g}**, 만기 **{T * 365:.0f}일**)과 같은 옵션의 가격이어야 합니다."
+    )
+    st.caption(
+        "국내 개별주식옵션은 거래가 적어 호가가 비어 있거나 가격이 오래된 경우가 많습니다. "
+        "비교가 잘 되는 건 코스피200 옵션, 그리고 거래가 많은 미국 대형주·S&P 500 옵션입니다."
+    )
+
+    st.session_state.setdefault("mkt_price", 0.0)
+    mkt = st.number_input("시장 옵션 가격", min_value=0.0, step=1.0 if (S >= 1000 and not index_loaded()) else 0.01,
+                          format="%.2f", key="mkt_price")
+    if mkt <= 0:
+        st.info("시장 옵션 가격을 입력하면 네 가지 이론가와의 차이, 그리고 시장가격에 담긴 변동성(내재변동성)을 보여줍니다.")
+    else:
+        theo = [("블랙-숄즈", p_bs), (f"이항모형 ({steps}단계)", p_bin), ("몬테카를로", p_mc), ("헤스톤", p_h)]
+        rows_cmp = []
+        for nm, val in theo:
+            if val is None:
+                rows_cmp.append({"방법": nm, "이론가": NA, "시장가 − 이론가": "-", "차이 (%)": "-"})
+            else:
+                rows_cmp.append({"방법": nm, "이론가": fmt(val), "시장가 − 이론가": f"{mkt - val:+,.{dec}f}",
+                                 "차이 (%)": f"{(mkt - val) / val * 100:+.1f}%" if val else "-"})
+        iv = implied_vol(mkt, S, K, T, r, q, option)
+        i1, i2, i3 = st.columns(3)
+        i1.metric("시장 옵션 가격", fmt(mkt))
+        i2.metric("시장의 내재변동성", "계산 불가" if np.isnan(iv) else f"{iv * 100:.1f}%",
+                  delta=None if np.isnan(iv) else f"입력 σ 대비 {(iv - sigma) * 100:+.1f}%p", delta_color="off")
+        i3.metric("입력한 변동성 σ", f"{sigma * 100:.1f}%")
+        st.dataframe(pd.DataFrame(rows_cmp), hide_index=True)
+
+        if np.isnan(iv):
+            fs, fk = S * np.exp(-q * T), K * np.exp(-r * T)
+            lo_b, hi_b = (max(fs - fk, 0), fs) if option == "call" else (max(fk - fs, 0), fk)
+            st.warning(f"이 가격을 설명하는 변동성이 없습니다. 무차익 조건상 이 옵션 가격은 {fmt(lo_b)} ~ {fmt(hi_b)} "
+                       "사이여야 합니다. 콜·풋, 행사가격, 만기가 사이드바 조건과 같은지 확인하세요.")
+        else:
+            gap_pp = (iv - sigma) * 100
+            if abs(gap_pp) < 0.5:
+                verdict = "입력한 σ로 계산한 이론가와 시장가격이 **거의 같습니다**. 시장의 예상 변동성이 과거와 비슷하다는 뜻입니다."
+            elif gap_pp > 0:
+                verdict = ("입력한 σ로 계산한 이론가보다 시장 옵션이 **비쌉니다**. "
+                           "시장은 과거보다 **앞으로 더 크게 움직일 것**이라고 보고 있다는 뜻입니다.")
+            else:
+                verdict = ("입력한 σ로 계산한 이론가보다 시장 옵션이 **쌉니다**. "
+                           "시장은 과거보다 **앞으로 덜 움직일 것**이라고 보고 있다는 뜻입니다.")
+            st.markdown(f"시장가격을 블랙-숄즈에 거꾸로 넣으면 σ = **{iv * 100:.1f}%** 가 나옵니다. " + verdict)
+            if american:
+                st.caption("미국형은 조기행사 가치가 있어 블랙-숄즈 내재변동성은 근사치입니다.")
+        with st.expander("이론가와 시장가가 다른 이유"):
+            st.markdown(
+                "- **변동성 가정**: 모형은 과거 변동성을 쓰지만, 시장은 앞으로의 변동성을 예상해서 가격을 매깁니다. 차이의 대부분은 여기서 나옵니다.\n"
+                "- **호가 스프레드와 유동성**: 거래가 적으면 매수·매도 호가 차이가 크고, 마지막 체결가가 오래된 값일 수 있습니다.\n"
+                "- **배당·금리 가정**: 예상 배당이나 할인에 쓰는 금리가 시장 참여자와 다를 수 있습니다.\n"
+                "- **모형의 한계**: σ가 일정하다는 가정 자체가 틀렸다는 것이 변동성 스마일로 드러나며, 이 때문에 헤스톤 같은 모형을 씁니다."
+            )
+
+    st.divider()
+    st.subheader("여러 행사가격 한꺼번에: 시장의 변동성 스마일")
+    st.markdown(
+        f"같은 만기({T:g}년)의 **{'콜' if option == 'call' else '풋'}** 옵션 가격을 행사가격별로 붙여 넣으세요. "
+        "한 줄에 `행사가격 시장가격` 형식이며, 엑셀에서 두 열을 복사해 붙여 넣어도 됩니다."
+    )
+    example = "\n".join(f"{round_strike(S * m):.0f}\t" for m in (0.9, 0.95, 1.0, 1.05, 1.1))
+    text = st.text_area("행사가격과 시장가격", key="mkt_table", height=160, placeholder=example.replace("\t", "  (가격)"))
+    quotes = parse_market_quotes(text) if text else pd.DataFrame(columns=["K", "시장가격"])
+    if quotes.empty:
+        st.caption("붙여 넣으면 행사가격별 내재변동성을 계산해 헤스톤 모형의 스마일, 블랙-숄즈의 평평한 선과 함께 그립니다.")
+    elif american:
+        st.info("행사가격별 비교는 유럽형 기준입니다. 사이드바에서 유럽형을 고르세요.")
+    else:
+        out = []
+        for Kq, mq in zip(quotes["K"], quotes["시장가격"]):
+            bs_q = bs_price(S, Kq, T, r, sigma, q, option)
+            h_q = heston_price(S, Kq, T, r, q=q, option=option, **HP)
+            out.append({
+                "행사가격": Kq, "시장가격": mq, "BS 이론가": bs_q, "헤스톤 이론가": h_q,
+                "시장 내재변동성": implied_vol(mq, S, Kq, T, r, q, option),
+                "헤스톤 내재변동성": implied_vol(h_q, S, Kq, T, r, q, option),
+            })
+        res = pd.DataFrame(out)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=res["행사가격"], y=res["시장 내재변동성"] * 100, mode="markers+lines", name="시장",
+                                 line=dict(color="#111827", width=2), marker=dict(size=9)))
+        fig.add_trace(go.Scatter(x=res["행사가격"], y=res["헤스톤 내재변동성"] * 100, mode="lines", name="헤스톤",
+                                 line=dict(color=COLORS["anti"], width=2)))
+        fig.add_hline(y=sigma * 100, line_dash="dash", line_color=COLORS["bs"], annotation_text=f"블랙-숄즈 σ = {sigma * 100:.1f}%")
+        fig.add_vline(x=S, line_dash="dot", line_color=COLORS["k"], annotation_text="현재 주가")
+        st.plotly_chart(base_layout(fig, "행사가격 K", "내재변동성 (%)", height=380))
+        show = res.copy()
+        for c in ["시장가격", "BS 이론가", "헤스톤 이론가"]:
+            show[c] = show[c].map(fmt)
+        for c in ["시장 내재변동성", "헤스톤 내재변동성"]:
+            show[c] = show[c].map(lambda x: "-" if np.isnan(x) else f"{x * 100:.1f}%")
+        show["행사가격"] = show["행사가격"].map(lambda x: f"{x:,.{0 if S >= 1000 else 2}f}")
+        st.dataframe(show, hide_index=True)
+        st.caption(
+            "시장 내재변동성이 행사가격마다 다르면(스마일·스큐) σ 하나로는 모든 시장가격을 맞출 수 없다는 뜻입니다. "
+            "사이드바의 헤스톤 파라미터(특히 ρ, ξ)를 움직여 보라색 선을 검은 점에 가깝게 맞춰 보세요. "
+            "실무에서는 이 작업을 최적화로 자동화하는데, 이를 캘리브레이션이라고 합니다."
+        )
 
 st.divider()
 st.caption("모든 모형은 test_models.py 의 검증 테스트(교재 예제 재현, 풋콜패리티, 수렴, 경제적 상식)를 통과했습니다.")

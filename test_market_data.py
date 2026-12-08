@@ -81,3 +81,226 @@ def test_exact_name_first():
 @pytest.mark.parametrize("p,k", [(71300, 71000), (184500, 180000), (9870, 9900), (42.3, 42)])
 def test_round_strike(p, k):
     assert round_strike(p) == k
+
+
+from market_data import parse_naver_quote  # noqa: E402
+
+
+def test_parse_naver_quote():
+    q = parse_naver_quote({"datas": [{"closePrice": "1,863,000", "marketStatus": "OPEN",
+                                      "localTradedAt": "2026-12-07T11:05:12+09:00", "fluctuationsRatio": "-1.25"}]})
+    assert q["price"] == 1_863_000
+    assert q["status"] == "OPEN"
+    assert q["time"].hour == 11 and q["change_pct"] == -1.25
+
+
+def test_parse_naver_quote_empty():
+    with pytest.raises(ValueError):
+        parse_naver_quote({"datas": []})
+
+
+import market_data as md  # noqa: E402
+
+
+def _fake_history():
+    idx = pd.bdate_range(end="2026-12-04", periods=260)
+    return pd.Series(np.linspace(70000, 75000, 260), index=idx)
+
+
+def test_load_stock_uses_naver_for_price(monkeypatch):
+    monkeypatch.setattr(md, "fetch_prices", lambda c, m: (_fake_history(), "FinanceDataReader"))
+    monkeypatch.setattr(md, "fetch_dividends", lambda c, m: pd.Series(dtype=float))
+    monkeypatch.setattr(md, "fetch_risk_free", lambda k=None: (2.9, "20261204"))
+    monkeypatch.setattr(md, "fetch_live_quote", lambda c, m="": {
+        "price": 76100.0, "status": "OPEN", "time": dt.datetime(2026, 12, 7, 11, 20), "change_pct": 0.5,
+        "source": "네이버 금융 실시간"})
+    out = md.load_stock("005930", "삼성전자", "KOSPI")
+    assert out["price"] == 76100.0                     # 일별 종가(75000)가 아니라 네이버 현재가
+    assert out["price_source"] == "네이버 금융 실시간"
+    assert out["history_source"] == "FinanceDataReader"
+    assert not out["warnings"]
+
+
+def test_load_stock_falls_back_to_last_close(monkeypatch):
+    monkeypatch.setattr(md, "fetch_prices", lambda c, m: (_fake_history(), "FinanceDataReader"))
+    monkeypatch.setattr(md, "fetch_dividends", lambda c, m: pd.Series(dtype=float))
+    monkeypatch.setattr(md, "fetch_risk_free", lambda k=None: (2.9, "20261204"))
+
+    def fail(c, m=""):
+        raise RuntimeError("HTTP 403")
+    monkeypatch.setattr(md, "fetch_live_quote", fail)
+    out = md.load_stock("005930", "삼성전자", "KOSPI")
+    assert out["price"] == pytest.approx(75000.0)
+    assert "마지막 종가" in out["price_source"] and any("네이버" in w for w in out["warnings"])
+
+
+from market_data import parse_market_quotes  # noqa: E402
+
+
+def test_parse_market_quotes_formats():
+    text = """행사가격\t콜가격
+90,000\t6,350
+92000 4800
+94000;3500
+96000,2400
+# 메모
+abc def
+"""
+    df = parse_market_quotes(text)
+    assert df["K"].tolist() == [90000, 92000, 94000, 96000]
+    assert df["시장가격"].tolist() == [6350, 4800, 3500, 2400]
+
+
+def test_parse_market_quotes_empty():
+    assert parse_market_quotes("").empty
+
+
+# KRX 옵션 / 코스피200 ---------------------------------------------------
+from market_data import (second_thursday, parse_krx_options, close_on, find_in_listing as _find,  # noqa: E402
+                         fallback_listing as _fb)
+
+KRX_SAMPLE = {"OutBlock_1": [
+    {"BAS_DD": "20261204", "PROD_NM": "코스피200 옵션", "ISU_NM": "코스피200 C 202612 1,000.0",
+     "TDD_CLSPRC": "21.35", "ACC_TRDVOL": "15,234", "ACC_OPNINT_QTY": "40,120", "IMP_VOLT": "18.52"},
+    {"ISU_NM": "코스피200 P 202612 1,000.0", "TDD_CLSPRC": "8.10", "ACC_TRDVOL": "9,876",
+     "ACC_OPNINT_QTY": "30,001", "IMP_VOLT": "19.40"},
+    {"ISU_NM": "코스피200 C 202612 1,050.0", "TDD_CLSPRC": "-", "ACC_TRDVOL": "0", "ACC_OPNINT_QTY": "12",
+     "IMP_VOLT": "-"},
+    {"ISU_NM": "코스피200 C 202701 1,000.0", "TDD_CLSPRC": "35.00", "ACC_TRDVOL": "120", "ACC_OPNINT_QTY": "800",
+     "IMP_VOLT": "20.10"},
+    {"ISU_NM": "미니코스피200 C 202612 1,000.0", "TDD_CLSPRC": "21.30", "ACC_TRDVOL": "500"},
+    {"ISU_NM": "코스피200 위클리(목) C 2612W2 1,000.0", "TDD_CLSPRC": "5.0"},
+    {"ISU_NM": "삼성전자 C 202612 95,000", "TDD_CLSPRC": "2,350", "ACC_TRDVOL": "31", "IMP_VOLT": "33.10"},
+]}
+
+
+def test_second_thursday():
+    assert second_thursday(2026, 12) == dt.date(2026, 12, 10)
+    assert second_thursday(2027, 1) == dt.date(2027, 1, 14)
+    assert second_thursday(2026, 10) == dt.date(2026, 10, 8)   # 1일이 목요일인 달
+
+
+def test_parse_krx_options_kospi200():
+    df = parse_krx_options(KRX_SAMPLE, "코스피200")
+    assert len(df) == 4                                  # 미니·위클리·삼성전자 제외
+    c = df[(df["권리"] == "call") & (df["만기월"] == "202612")]
+    assert c["K"].tolist() == [1000.0, 1050.0]
+    assert c["종가"].iloc[0] == 21.35 and np.isnan(c["종가"].iloc[1])
+    assert c["제공 내재변동성"].iloc[0] == pytest.approx(0.1852)
+    assert c["만기일"].iloc[0] == dt.date(2026, 12, 10)
+
+
+def test_parse_krx_options_stock():
+    df = parse_krx_options(KRX_SAMPLE, "삼성전자")
+    assert df["K"].tolist() == [95000.0] and df["종가"].iloc[0] == 2350
+
+
+def test_parse_krx_options_bad_format():
+    with pytest.raises(ValueError):
+        parse_krx_options({"respCode": "401", "respMsg": "Unauthorized"}, "코스피200")
+
+
+def test_close_on_uses_previous_trading_day():
+    s = pd.Series([1.0, 2.0, 3.0], index=pd.to_datetime(["2026-12-02", "2026-12-03", "2026-12-04"]))
+    assert close_on(s, dt.date(2026, 12, 6)) == (3.0, dt.date(2026, 12, 4))   # 일요일 → 금요일 종가
+    assert close_on(s, dt.date(2026, 12, 3)) == (2.0, dt.date(2026, 12, 3))
+
+
+@pytest.mark.parametrize("q", ["코스피200", "kospi200", "KOSPI 200", "코스피 200 지수"])
+def test_index_is_searchable(q):
+    hit = _find(q, _fb())
+    assert hit.iloc[0]["Code"] == "KPI200" and hit.iloc[0]["Market"] == "INDEX"
+
+
+def test_parse_naver_index_old_format():
+    q = parse_naver_quote({"result": {"areas": [{"datas": [{"nv": 103725, "ms": "OPEN", "cr": 0.42}]}]}})
+    assert q["price"] == pytest.approx(1037.25) and q["status"] == "OPEN"
+
+
+
+# 미국 ---------------------------------------------------------------
+from market_data import normalize_us_chain  # noqa: E402
+
+
+@pytest.mark.parametrize("q,code,market", [("AAPL", "AAPL", "US"), ("aapl", "AAPL", "US"), ("BRK.B", "BRK.B", "US"),
+                                           ("S&P 500", "^SPX", "US_INDEX"), ("spx", "^SPX", "US_INDEX")])
+def test_us_search(q, code, market):
+    hit = find_in_listing(q, fallback_listing())
+    assert (hit.iloc[0]["Code"], hit.iloc[0]["Market"]) == (code, market)
+
+
+def test_korean_exact_name_beats_us_ticker():
+    hit = find_in_listing("naver", fallback_listing())
+    assert hit.iloc[0]["Code"] == "035420"                 # 한국 NAVER 가 먼저
+    assert (hit["Market"] == "US").any()                   # 미국 후보도 함께 보여줌
+
+
+def test_korean_name_query_has_no_us_row():
+    assert not (find_in_listing("삼성전자", fallback_listing())["Market"] == "US").any()
+
+
+def test_normalize_us_chain_uses_mid_and_last():
+    calls = pd.DataFrame({"contractSymbol": ["AAPL261218C00200000", "AAPL261218C00250000"],
+                          "strike": [200.0, 250.0], "lastPrice": [25.0, 3.1], "bid": [24.5, 0.0], "ask": [25.5, 0.0],
+                          "volume": [1200, np.nan], "openInterest": [5000, 10], "impliedVolatility": [0.28, 0.31]})
+    puts = pd.DataFrame({"contractSymbol": ["AAPL261218P00200000"], "strike": [200.0], "lastPrice": [4.0],
+                         "bid": [3.9], "ask": [4.1], "volume": [300], "openInterest": [900], "impliedVolatility": [0.30]})
+    df = normalize_us_chain(calls, puts, "2026-12-18")
+    c = df[df["권리"] == "call"]
+    assert c["종가"].tolist() == [25.0, 3.1]                # 호가 있으면 중간값, 없으면 마지막 체결가
+    assert c["가격 기준"].tolist() == ["중간호가", "마지막 체결가"]
+    assert c["거래량"].tolist() == [1200, 0]
+    assert df["만기일"].iloc[0] == dt.date(2026, 12, 18)
+    assert df[df["권리"] == "put"]["제공 내재변동성"].iloc[0] == 0.30
+
+
+# 코인 (Deribit) ---------------------------------------------------------
+from market_data import parse_deribit_name, parse_deribit_options, compute_hist_vol as _hv  # noqa: E402
+
+
+@pytest.mark.parametrize("q,code", [("BTC", "BTC"), ("비트코인", "BTC"), ("bitcoin", "BTC"), ("eth", "ETH"), ("이더리움", "ETH")])
+def test_crypto_search(q, code):
+    hit = find_in_listing(q, fallback_listing())
+    assert (hit.iloc[0]["Code"], hit.iloc[0]["Market"]) == (code, "CRYPTO")
+
+
+def test_btc_also_offers_us_ticker():
+    hit = find_in_listing("BTC", fallback_listing())
+    assert hit["Market"].tolist() == ["CRYPTO", "US"]
+
+
+def test_parse_deribit_name():
+    cur, exp, k, right = parse_deribit_name("BTC-27DEC26-100000-C")
+    assert (cur, k, right) == ("BTC", 100000.0, "call")
+    assert exp == dt.datetime(2026, 12, 27, 8, 0, tzinfo=dt.timezone.utc)
+    assert parse_deribit_name("ETH-5JAN27-3250-P")[1].day == 5
+    assert parse_deribit_name("BTC-PERPETUAL") is None
+    assert parse_deribit_name("BTC-31FEB26-100000-C") is None
+    assert parse_deribit_name("ETH-5JAN27-1d5-P")[2] == 1.5
+
+
+def test_parse_deribit_options_converts_to_usd():
+    now = dt.datetime(2026, 12, 8, 1, 0, tzinfo=dt.timezone.utc)
+    rows = [
+        {"instrument_name": "BTC-27DEC26-100000-C", "underlying_price": 101000.0, "bid_price": 0.030, "ask_price": 0.032,
+         "mark_price": 0.0312, "mark_iv": 48.5, "volume": 120.5, "open_interest": 900.0},
+        {"instrument_name": "BTC-27DEC26-100000-P", "underlying_price": 101000.0, "bid_price": None, "ask_price": 0.025,
+         "mark_price": 0.0215, "mark_iv": 49.1, "volume": 0, "open_interest": 300.0},
+        {"instrument_name": "BTC-7DEC26-90000-C", "underlying_price": 100500.0, "mark_price": 0.1},   # 이미 만기
+        {"instrument_name": "BTC-PERPETUAL", "mark_price": 100000},
+    ]
+    df = parse_deribit_options(rows, index_price=100000.0, now=now)
+    assert len(df) == 2
+    c = df[df["권리"] == "call"].iloc[0]
+    assert c["종가"] == pytest.approx(0.031 * 100000)          # 중간호가 × 지수가격
+    assert c["가격 기준"] == "중간호가" and c["제공 내재변동성"] == pytest.approx(0.485)
+    assert c["마크가격 (USD)"] == pytest.approx(0.0312 * 100000)
+    assert c["매수호가"] == pytest.approx(0.030 * 100000)
+    assert c["매도호가"] == pytest.approx(0.032 * 100000)
+    p = df[df["권리"] == "put"].iloc[0]
+    assert p["종가"] == pytest.approx(0.0215 * 100000) and p["가격 기준"] == "마크가격"
+
+
+def test_crypto_vol_uses_365_days():
+    s = gbm_close(0.6, n=3000)
+    assert _hv(s, 3000, 365) == pytest.approx(_hv(s, 3000, 252) * math.sqrt(365 / 252))

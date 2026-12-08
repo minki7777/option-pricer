@@ -112,3 +112,48 @@ def test_tree_root_matches_price():
         binomial_price(50, 50, 5 / 12, 0.10, 0.40, option="put", steps=5, american=True)
     )
     assert 0 < tree["p"] < 1
+
+
+# 5. 헤스톤 ----------------------------------------------------------
+from models import heston_price, heston_mc, heston_smile, implied_vol  # noqa: E402
+
+H = dict(S=100, K=100, T=1.0, r=0.03, q=0.01)
+HP = dict(v0=0.04, kappa=2.0, theta=0.04, xi=0.5, rho=-0.7)
+
+
+@pytest.mark.parametrize("option", ["call", "put"])
+def test_heston_reduces_to_bs_when_vol_is_constant(option):
+    # ξ → 0 이고 v0 = θ = σ² 이면 변동성이 일정 → 블랙-숄즈와 같아야 한다
+    h = heston_price(**H, option=option, v0=0.04, kappa=2.0, theta=0.04, xi=1e-3, rho=0.0)
+    assert h == pytest.approx(bs_price(**H, sigma=0.2, option=option), abs=1e-3)
+
+
+@pytest.mark.parametrize("option", ["call", "put"])
+def test_heston_formula_matches_heston_monte_carlo(option):
+    # 공식(푸리에 적분)과 시뮬레이션이라는 완전히 다른 두 방법이 같은 값을 내야 한다
+    f = heston_price(**H, option=option, **HP)
+    m, se = heston_mc(**H, option=option, **HP, n_paths=200_000, steps_per_year=250, seed=7)
+    assert abs(f - m) < 4 * se + 0.02   # 0.02: 시간 이산화 오차 여유
+
+
+def test_heston_put_call_parity():
+    c = heston_price(**H, option="call", **HP)
+    p = heston_price(**H, option="put", **HP)
+    assert put_call_parity_gap(c, p, H["S"], H["K"], H["T"], H["r"], H["q"]) == pytest.approx(0, abs=1e-7)
+
+
+def test_heston_negative_rho_gives_skew():
+    # ρ < 0 이면 행사가격이 낮을수록 내재변동성이 높다 (주식시장의 스큐)
+    Ks, iv = heston_smile(100, 1.0, 0.03, 0.0, **HP, n=7)
+    assert np.all(np.diff(iv) < 0)
+
+
+def test_implied_vol_roundtrip():
+    p = bs_price(100, 110, 0.5, 0.03, 0.27, 0.01, "call")
+    assert implied_vol(p, 100, 110, 0.5, 0.03, 0.01, "call") == pytest.approx(0.27, abs=1e-8)
+
+
+
+def test_bs_zero_volatility_returns_discounted_deterministic_payoff():
+    assert bs_price(100, 100, 1, 0, 0, option="call") == 0
+    assert bs_price(100, 105, 1, 0, 0, option="put") == 5

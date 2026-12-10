@@ -8,14 +8,15 @@
 
 import datetime as dt
 import time
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from market_data import (CRYPTO_NAMES, close_on, fetch_deribit_chain, fetch_krx_options, fetch_listing, fetch_live_quote,
-                         fetch_us_chain, fetch_us_expiries, find_in_listing, is_any_index, is_crypto, is_index, is_us,
+from market_data import (close_on, fetch_deribit_chain, fetch_krx_options, fetch_live_quote,
+                         fetch_us_chain, fetch_us_expiries, is_any_index, is_crypto, is_index, is_us,
                          load_stock,
                          parse_market_quotes, round_strike, second_thursday)
 from models import (
@@ -51,11 +52,6 @@ def cached_binomial_price(S, K, T, r, sigma, q, option, steps, american):
     return binomial_price(S, K, T, r, sigma, q, option, steps, american)
 
 
-@st.cache_data(ttl=24 * 3600, show_spinner=False)
-def cached_listing():
-    return fetch_listing()
-
-
 @st.cache_data(ttl=3600, show_spinner="시장 데이터를 불러오는 중...")
 def cached_load_stock(code, name, market, ecos_key):
     return load_stock(code, name, market, ecos_key)
@@ -66,6 +62,37 @@ def ecos_key_from_secrets():
         return st.secrets.get("ECOS_API_KEY", "")
     except Exception:  # secrets 파일이 없을 때
         return ""
+
+
+US_OPTION_EXAMPLES = {
+    "AAPL": "애플", "MSFT": "마이크로소프트", "NVDA": "엔비디아",
+    "TSLA": "테슬라", "AMZN": "아마존",
+}
+
+
+def load_us_option_stock():
+    code = st.session_state.get("us_option_pick")
+    if code is None:
+        return
+    name = US_OPTION_EXAMPLES[code]
+    try:
+        expiries = cached_us_expiries(code)
+        if not expiries:
+            raise ValueError("Yahoo Finance가 옵션 만기를 반환하지 않았습니다.")
+    except Exception:
+        st.session_state["load_error"] = (
+            f"{code}의 옵션 만기를 Yahoo Finance에서 확인하지 못했습니다. 잠시 뒤 다시 시도해 주세요."
+        )
+        return
+    apply_stock(code, name, "US")
+    if st.session_state.get("load_error"):
+        return
+    stock = st.session_state["stock"]
+    day = dt.datetime.now(ZoneInfo("America/New_York")).date()
+    st.session_state["chain"] = {
+        "kind": "US", "expiries": expiries, "day": day, "S0": stock["price"],
+        "svc": f"Yahoo Finance 옵션 · 기초자산 {stock['asof']:%Y-%m-%d} 기준", "error": None,
+    }
 
 
 DEFAULTS = {"S": 100.0, "K": 100.0, "T": 1.0, "r_pct": 3.0, "sigma_pct": 20.0, "q_pct": 0.0}
@@ -162,6 +189,7 @@ def reset_market_comparison():
 
 
 def clear_stock():
+    st.session_state.pop("us_option_pick", None)
     reset_market_comparison()
     st.session_state["stock"] = None
     st.session_state["live"] = False
@@ -324,6 +352,9 @@ def us_market_iv_points(code, expiries, spot, day, r, q):
         except Exception:
             errors.append(expiry)
             continue
+        if chain.empty:
+            errors.append(expiry)
+            continue
         days = (dt.date.fromisoformat(expiry) - day).days
         bids, asks = chain["매수호가"], chain["매도호가"]
         eligible = (bids > 0) & (asks >= bids) & chain["K"].between(spot * 0.7, spot * 1.3)
@@ -331,7 +362,7 @@ def us_market_iv_points(code, expiries, spot, day, r, q):
         for strike, bid, ask, right in zip(quotes["K"], quotes["매수호가"], quotes["매도호가"], quotes["권리"]):
             iv = implied_vol((bid + ask) / 2, spot, strike, days / 365, r, q, right)
             if np.isfinite(iv):
-                points.append((strike, days, iv * 100))
+                points.append((float(strike), days, float(iv * 100), expiry, right, float(bid), float(ask)))
     return points, errors
 
 
@@ -443,31 +474,21 @@ if st.sidebar.radio("분석 화면", ["가격모형 비교", "전략 손익"], k
 # ---------------------------------------------------------------
 with st.sidebar:
     st.radio("수치 입력 방식", ["직접 입력", "슬라이더"], horizontal=True, key="sidebar_input_mode")
-    st.header("종목 불러오기")
-    category = st.radio("자산 유형", ["주식·지수", "코인"], horizontal=True,
-                        key="asset_category", on_change=clear_stock)
-    if category == "코인":
-        coin = st.selectbox("코인 선택", list(CRYPTO_NAMES), format_func=CRYPTO_NAMES.get)
-        st.button("코인 불러오기", type="primary", on_click=apply_stock,
-                  args=(coin, CRYPTO_NAMES[coin], "CRYPTO"))
+    st.header("미국 주식 옵션")
+    query = st.text_input("종목명 또는 티커", key="query", placeholder="예: AAPL, 엔비디아")
+    term = query.strip().casefold()
+    suggestions = [code for code, name in US_OPTION_EXAMPLES.items()
+                   if term in code.casefold() or term in name.casefold()]
+    if suggestions:
+        st.pills(
+            "검색 결과" if term else "예시 종목",
+            suggestions, format_func=lambda code: f"{code} · {US_OPTION_EXAMPLES[code]}",
+            key="us_option_pick", on_change=load_us_option_stock,
+        )
+        if st.session_state.get("load_error") and st.session_state.get("us_option_pick"):
+            st.button("종목 다시 불러오기", on_click=load_us_option_stock)
     else:
-        query = st.text_input("종목명 또는 코드", key="query", placeholder="예: 코스피200, 삼성전자, AAPL")
-        if query.strip():
-            listing, listing_src = cached_listing()
-            matches = find_in_listing(query, listing)
-            matches = matches[matches["Market"] != "CRYPTO"].head(30)
-            st.caption(listing_src)
-        else:
-            matches = pd.DataFrame()
-        if query and matches.empty:
-            st.caption("검색 결과가 없습니다. 6자리 종목코드로도 검색해 보세요.")
-        if not matches.empty:
-            rows = list(matches[["Code", "Name", "Market"]].itertuples(index=False, name=None))
-            pick = st.selectbox("종목 선택", options=range(len(rows)),
-                                format_func=lambda i, rows=rows: f"{rows[i][1]} ({rows[i][0]}, {rows[i][2]})")
-            st.text_input("ECOS API 키 (선택)", key="ecos_key", type="password",
-                          help="한국은행 ECOS에서 무료로 발급. 비워 두면 공개 sample 키로 시도하고, 실패하면 직접 입력합니다.")
-            st.button("불러와서 채우기", type="primary", on_click=apply_stock, args=rows[pick])
+        st.caption("지원 종목은 AAPL, MSFT, NVDA, TSLA, AMZN입니다.")
     if st.session_state.get("stock"):
         st.toggle("실시간 시세 반영", key="live", on_change=live_toggled,
                   help="켜 두면 현재가를 주기적으로 다시 받아 모든 계산을 새로 합니다. 장 마감 후에는 마지막 체결가가 유지됩니다.")
@@ -791,11 +812,6 @@ with tab1:
                 hovertemplate="행사가 %{x:,.2f}<br>잔존일수 %{y:.1f}일<br>IV %{z:.2f}%<extra></extra>",
                 showscale=True,
             ))
-            surface.add_trace(go.Scatter3d(
-                x=Ks, y=np.full(Ks.shape, T * 365), z=ivs * 100,
-                mode="lines+markers", name=f"위 2D 그래프 · {T * 365:.1f}일",
-                line=dict(color="#d946ef", width=7), marker=dict(size=3),
-            ))
             chain = st.session_state.get("chain") or {}
             if stock and chain.get("kind") == "US":
                 market_key = (stock["code"], chain["S0"], chain["day"], r, q)
@@ -808,10 +824,13 @@ with tab1:
                 if snapshot and snapshot[0] == market_key:
                     _, points, errors = snapshot
                     if points:
-                        market_strike, market_days, market_iv = np.asarray(points).T
+                        market_strike, market_days, market_iv, expiries, rights, bids, asks = zip(*points)
                         surface.add_trace(go.Scatter3d(
                             x=market_strike, y=market_days, z=market_iv, mode="markers",
-                            name="시장 IV (중간호가)", marker=dict(color="#f59e0b", size=4),
+                            name="Yahoo Finance 시장 IV", marker=dict(color="#f472d0", size=5),
+                            customdata=list(zip(expiries, ["콜" if right == "call" else "풋" for right in rights], bids, asks)),
+                            hovertemplate=("만기 %{customdata[0]} · %{customdata[1]}<br>행사가 $%{x:,.2f}"
+                                           "<br>시장 IV %{z:.2f}%<br>매수 $%{customdata[2]:.2f} / 매도 $%{customdata[3]:.2f}<extra></extra>"),
                         ))
                         st.caption(f"시장 IV는 조회한 기초자산 가격 {chain['S0']:,.2f} 기준입니다. "
                                    "미국형 개별주식 옵션은 유럽형 공식으로 역산한 근사값입니다.")
@@ -820,15 +839,14 @@ with tab1:
                     if errors:
                         st.caption("조회 실패 만기 · " + ", ".join(errors))
             else:
-                st.caption("시장 IV 점을 보려면 미국 종목의 옵션 만기를 ⑤ 탭에서 먼저 불러오세요.")
+                st.caption("시장 IV를 보려면 사이드바에서 미국 주식 옵션 종목을 선택하세요.")
             surface.update_layout(
                 height=550, margin=dict(l=0, r=0, t=15, b=0),
                 scene=dict(xaxis_title="행사가 K", yaxis_title="만기까지 남은 일수",
                            zaxis_title="내재변동성 (%)"),
             )
             st.plotly_chart(surface, key="heston_iv_surface")
-            st.caption("같은 헤스톤 설정에서 만기와 행사 가격을 바꿔 계산한 모형 IV입니다. "
-                       "보라색 선은 위 2D 그래프의 만기입니다. IV를 구하지 못한 점은 비워 둡니다.")
+            st.caption("표면은 헤스톤 모형 IV입니다. 분홍색 점은 Yahoo Finance 양방향 호가의 중간값으로 역산한 시장 IV입니다.")
 
     with st.expander("네 방법 한 줄 요약"):
         st.markdown(
@@ -1003,8 +1021,7 @@ with tab4:
 with tab5:
     st.subheader("옵션 시세 불러오기")
     if not stock:
-        st.info("먼저 사이드바에서 종목이나 지수를 불러오세요. 한국은 **코스피200**·삼성전자 등, 미국은 **AAPL**·**S&P500** 등, "
-                "코인은 자산 유형에서 선택하면 됩니다. 그 기초자산의 옵션 시세를 가져옵니다.")
+        st.info("사이드바에서 미국 주식 옵션 종목을 선택하세요.")
     else:
         us_mode = is_us(stock["market"])
         crypto_mode = is_crypto(stock["market"])

@@ -73,6 +73,23 @@ for k_, v_ in DEFAULTS.items():
     st.session_state.setdefault(k_, v_)
 
 
+def sidebar_number(label, key, default, *, min_value=None, max_value=None, step, help=None, format=None):
+    """한 계산값을 입력칸과 슬라이더에서 공유한다."""
+    direct = min_value is None or st.session_state["sidebar_input_mode"] == "직접 입력"
+    widget = st.number_input if direct else st.slider
+    input_kind = "unbounded" if min_value is None else "number" if direct else "slider"
+    widget_key = f"_sidebar_{key}_{input_kind}"
+    st.session_state[widget_key] = st.session_state.setdefault(key, default)
+
+    def update():
+        st.session_state[key] = st.session_state[widget_key]
+
+    return widget(
+        label, min_value=min_value, max_value=max_value, step=step,
+        key=widget_key, on_change=update, help=help, format=format,
+    )
+
+
 def clamp(x, lo, hi):
     return min(max(x, lo), hi)
 
@@ -419,6 +436,7 @@ if st.sidebar.radio("분석 화면", ["가격모형 비교", "전략 손익"], k
 # 사이드바: 옵션 조건
 # ---------------------------------------------------------------
 with st.sidebar:
+    st.radio("수치 입력 방식", ["직접 입력", "슬라이더"], horizontal=True, key="sidebar_input_mode")
     st.header("종목 불러오기")
     category = st.radio("자산 유형", ["주식·지수", "코인"], horizontal=True,
                         key="asset_category", on_change=clear_stock)
@@ -448,7 +466,7 @@ with st.sidebar:
         st.toggle("실시간 시세 반영", key="live", on_change=live_toggled,
                   help="켜 두면 현재가를 주기적으로 다시 받아 모든 계산을 새로 합니다. 장 마감 후에는 마지막 체결가가 유지됩니다.")
         if st.session_state.get("live"):
-            st.select_slider("갱신 주기 (초)", options=[15, 30, 60, 120], value=30, key="live_every")
+            sidebar_number("갱신 주기 (초)", "live_every", 30, min_value=15, max_value=120, step=1)
         st.button("예시 값으로 되돌리기", on_click=clear_stock)
     live = bool(st.session_state.get("stock") and st.session_state.get("live"))
 
@@ -465,31 +483,28 @@ with st.sidebar:
                         help="30일이면 30/365 ≈ 0.082")
     st.caption(f"= 약 {T * 365:.0f}일")
     if is_crypto(loaded_market()):
-        r = st.number_input("모형 금리 r (%)", step=0.01, format="%.6f", key="r_pct") / 100
+        r = sidebar_number("모형 금리 r (%)", "r_pct", DEFAULTS["r_pct"], step=0.01, format="%.6f") / 100
     else:
-        r = st.slider("무위험이자율 r (%)", min_value=0.0, max_value=10.0, step=0.01, key="r_pct") / 100
-    sigma = st.slider("변동성 σ (%)", min_value=5.0, max_value=150.0, step=0.1, key="sigma_pct") / 100
-    q = st.slider("배당수익률 q (%)", min_value=0.0, max_value=10.0, step=0.01, key="q_pct") / 100
+        r = sidebar_number("무위험이자율 r (%)", "r_pct", DEFAULTS["r_pct"], min_value=0.0, max_value=10.0, step=0.01) / 100
+    sigma = sidebar_number("변동성 σ (%)", "sigma_pct", DEFAULTS["sigma_pct"], min_value=5.0, max_value=150.0, step=0.1) / 100
+    q = sidebar_number("배당수익률 q (%)", "q_pct", DEFAULTS["q_pct"], min_value=0.0, max_value=10.0, step=0.01) / 100
 
     with st.expander("헤스톤 모형 설정"):
         st.caption("헤스톤은 변동성도 무작위로 움직인다고 보는 모형입니다. 기본값은 주식에서 흔히 쓰는 수준입니다.")
         if st.checkbox("현재·장기 변동성을 위의 σ와 같게", value=True, key="h_link"):
             h_v0 = h_theta = sigma**2
         else:
-            h_v0 = (st.slider("현재 변동성 √v₀ (%)", min_value=5.0, max_value=150.0, value=float(round(sigma * 100, 1)), step=0.1) / 100) ** 2
-            h_theta = (st.slider("장기 평균 변동성 √θ (%)", min_value=5.0, max_value=150.0, value=float(round(sigma * 100, 1)), step=0.1) / 100) ** 2
-        h_kappa = st.slider("평균회귀 속도 κ", min_value=0.1, max_value=10.0, value=2.0, step=0.1, help="변동성이 장기 평균으로 돌아가는 속도")
-        h_xi = st.slider("변동성의 변동성 ξ", min_value=0.01, max_value=2.0, value=0.5, step=0.01, help="0에 가까우면 블랙-숄즈와 같아집니다")
-        h_rho = st.slider("주가·변동성 상관계수 ρ", min_value=-0.99, max_value=0.99, value=-0.7, step=0.01,
+            h_v0 = (sidebar_number("현재 변동성 √v₀ (%)", "h_v0_pct", float(round(sigma * 100, 1)), min_value=5.0, max_value=150.0, step=0.1) / 100) ** 2
+            h_theta = (sidebar_number("장기 평균 변동성 √θ (%)", "h_theta_pct", float(round(sigma * 100, 1)), min_value=5.0, max_value=150.0, step=0.1) / 100) ** 2
+        h_kappa = sidebar_number("평균회귀 속도 κ", "h_kappa", 2.0, min_value=0.1, max_value=10.0, step=0.1, help="변동성이 장기 평균으로 돌아가는 속도")
+        h_xi = sidebar_number("변동성의 변동성 ξ", "h_xi", 0.5, min_value=0.01, max_value=2.0, step=0.01, help="0에 가까우면 블랙-숄즈와 같아집니다")
+        h_rho = sidebar_number("주가·변동성 상관계수 ρ", "h_rho", -0.7, min_value=-0.99, max_value=0.99, step=0.01,
                           help="음수면 주가가 떨어질 때 변동성이 커집니다 (주식시장에서 흔한 현상)")
 
     st.header("계산 설정")
-    steps = st.slider("이항모형 단계 수 N", min_value=1, max_value=1000, value=200)
-    n_paths = st.select_slider(
-        "몬테카를로 경로 수",
-        options=[1_000, 5_000, 10_000, 50_000, 100_000, 500_000],
-        value=50_000,
-    )
+    steps = sidebar_number("이항모형 단계 수 N", "binomial_steps", 200, min_value=1, max_value=1000, step=1)
+    n_paths = sidebar_number("몬테카를로 경로 수", "mc_n_paths", 50_000,
+                             min_value=1_000, max_value=500_000, step=1_000)
     antithetic = st.checkbox("대조변수 기법 사용 (Z와 −Z를 짝지어 뽑기)", value=True)
     seed = int(st.number_input("난수 시드", min_value=0, max_value=9999, value=42, step=1))
 

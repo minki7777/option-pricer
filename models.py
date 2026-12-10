@@ -333,3 +333,153 @@ def heston_smile(S, T, r, q, v0, kappa, theta, xi, rho, n=21, width=0.3):
         p = heston_price(S, K, T, r, q=q, option=opt, v0=v0, kappa=kappa, theta=theta, xi=xi, rho=rho)
         ivs.append(implied_vol(p, S, K, T, r, q, opt))
     return Ks, np.array(ivs)
+
+
+# ---------------------------------------------------------------
+# 6. 유한차분법: 블랙-숄즈 편미분방정식을 격자 위에서 직접 푼다
+#    τ = 만기까지 남은 시간이라 두면  ∂V/∂τ = ½σ²S²·∂²V/∂S² + (r−q)S·∂V/∂S − rV
+#    FTCS(명시적): 현재 값만으로 다음 값을 바로 계산. 빠르지만 Δτ가 크면 폭발(불안정)
+#    BTCS(암시적): 연립방정식(삼중대각)을 풀어 다음 값을 구함. 항상 안정, 시간 정확도 1차
+#    CN(크랭크-니컬슨): 둘의 평균. 항상 안정, 시간 정확도 2차
+# ---------------------------------------------------------------
+from scipy.linalg import solve_banded  # noqa: E402
+
+FD_THETA = {"FTCS": 0.0, "BTCS": 1.0, "CN": 0.5}
+
+
+def fd_grid(S, K, T, r, sigma, q=0.0, option="call", method="CN", american=False, M=200, N=200, width=5.0):
+    """
+    격자 범위: [min(S,K)·e^(−width·σ√T), max(S,K)·e^(+width·σ√T)] — 만기까지 주가가 갈 수 있는 범위만 촘촘히 덮는다.
+    경계에서는 옵션이 아주 깊은 내가격/외가격이라 가치 ≈ 선도 기준 내재가치로 둔다.
+    반환 dict:
+      S: 주가 격자(M+1), tau: 남은 시간 격자(N+1), V: 옵션가치 (N+1)×(M+1) — V[n, i] = 남은 시간 tau[n], 주가 S[i]
+      price: 현재 주가에서의 값(선형보간), lam: FTCS 안정성 지표(≤1 이면 안정), stable: 계산 결과가 유한하고 안정한지
+    """
+    M, N = int(M), int(N)
+    theta = FD_THETA[method]
+    sw = width * sigma * np.sqrt(T)
+    Smin = max(min(S, K) * np.exp(-sw), 0.0)
+    Smax = max(S, K) * np.exp(sw)
+    if Smin < 0.05 * min(S, K):                 # 만기가 길면 0부터 시작
+        Smin = 0.0
+    dS = (Smax - Smin) / M
+    dt = T / N
+    Sg = Smin + dS * np.arange(M + 1)
+    s = Sg / dS                                 # 격자 위치 (0부터 시작하는 격자면 i 와 같음)
+    a = 0.5 * dt * (sigma**2 * s**2 - (r - q) * s)     # V_{i-1} 계수
+    b = -dt * (sigma**2 * s**2 + r)                     # V_i 계수
+    c = 0.5 * dt * (sigma**2 * s**2 + (r - q) * s)      # V_{i+1} 계수
+    pay = payoff(Sg, K, option).astype(float)
+
+    # 암시적 부분 (I − θL) 의 삼중대각 행렬 (내부 점 i = 1..M−1)
+    ab = None
+    if theta > 0:
+        ab = np.zeros((3, M - 1))
+        ab[0, 1:] = -theta * c[1:M - 1]
+        ab[1, :] = 1.0 - theta * b[1:M]
+        ab[2, :-1] = -theta * a[2:M]
+
+    def edge(x, tau):
+        """경계값: 선도 기준 내재가치 (미국형 풋의 아래쪽은 즉시 행사 가치)"""
+        fwd = x * np.exp(-q * tau) - K * np.exp(-r * tau)
+        if option == "call":
+            return max(fwd, 0.0) if not american else max(fwd, x - K, 0.0)
+        return max(-fwd, 0.0) if not american else max(-fwd, K - x, 0.0)
+
+    V = pay.copy()
+    grid = np.empty((N + 1, M + 1))
+    grid[0] = V
+    with np.errstate(over="ignore", invalid="ignore"):
+        for n in range(1, N + 1):
+            lo, hi = edge(Smin, n * dt), edge(Smax, n * dt)
+            rhs = V[1:-1] + (1 - theta) * (a[1:M] * V[:-2] + b[1:M] * V[1:-1] + c[1:M] * V[2:])
+            if theta > 0:
+                rhs[0] += theta * a[1] * lo
+                rhs[-1] += theta * c[M - 1] * hi
+                inner = solve_banded((1, 1), ab, rhs)
+            else:
+                inner = rhs
+            V = np.concatenate([[lo], inner, [hi]])
+            if american:
+                V = np.maximum(V, pay)          # 조기행사: 계속 보유 가치와 즉시 행사 가치 중 큰 값 (투영)
+            grid[n] = V
+    lam = float(np.max(dt * (sigma**2 * s[1:M] ** 2 + r)))   # FTCS 는 lam ≤ 1 이어야 계수가 모두 양수 → 안정
+    finite = bool(np.all(np.isfinite(grid)))
+    price = float(np.interp(S, Sg, grid[-1])) if finite else float("nan")
+    return {"S": Sg, "tau": np.linspace(0, T, N + 1), "V": grid, "price": price, "lam": lam,
+            "stable": finite and (theta > 0 or lam <= 1.0 + 1e-12), "dS": dS, "dt": dt, "Smin": Smin, "Smax": Smax}
+
+
+def ftcs_min_steps(S, K, T, sigma, r, M, width=5.0):
+    """FTCS 가 안정하려면 필요한 최소 시간 단계 수 N (fd_grid 와 같은 격자 기준)"""
+    sw = width * sigma * np.sqrt(T)
+    Smin = max(min(S, K) * np.exp(-sw), 0.0)
+    Smax = max(S, K) * np.exp(sw)
+    if Smin < 0.05 * min(S, K):
+        Smin = 0.0
+    dS = (Smax - Smin) / M
+    s_top = (Smax - dS) / dS
+    return int(np.ceil(T * (sigma**2 * s_top**2 + r)))
+
+
+
+def otm_smile(chain, S0):
+    """
+    한 만기의 콜·풋 표(권리, K, 종가 …)에서 외가격 옵션만 골라 하나의 스마일로 합친다.
+    행사가격 < 기초자산이면 풋, 이상이면 콜.
+    """
+    import pandas as pd
+    calls = chain[(chain["권리"] == "call") & (chain["K"] >= S0)]
+    puts = chain[(chain["권리"] == "put") & (chain["K"] < S0)]
+    return pd.concat([puts, calls]).sort_values("K").reset_index(drop=True)
+
+
+def calibrate_heston(S, T, r, q, Ks, prices, options, x0, free=("v0", "xi", "rho"), fixed=None, max_nfev=40):
+    """
+    헤스톤 파라미터를 시장 옵션 가격에 맞춘다 (최소제곱).
+    잔차 = (헤스톤 가격 − 시장 가격) / 베가  ≈ 내재변동성 차이 → 행사가격마다 비슷한 무게로 맞춤.
+    한 만기만으로는 κ와 θ를 구분하기 어려워서 기본으로 v0, ξ, ρ 만 맞추고 θ = v0 로 둔다.
+    반환: (파라미터 dict, 내재변동성 RMSE)
+    """
+    from scipy.optimize import least_squares
+    fixed = dict(fixed or {})
+    bounds = {"v0": (1e-4, 4.0), "theta": (1e-4, 4.0), "kappa": (0.05, 10.0), "xi": (0.01, 3.0), "rho": (-0.99, 0.99)}
+    Ks, prices = np.asarray(Ks, float), np.asarray(prices, float)
+    ivs = np.array([implied_vol(p, S, k, T, r, q, o) for p, k, o in zip(prices, Ks, options)])
+    ok = np.isfinite(ivs)
+    Ks, prices, ivs = Ks[ok], prices[ok], ivs[ok]
+    options = [o for o, g in zip(options, ok) if g]
+    if len(Ks) < 3:
+        raise ValueError("내재변동성을 구할 수 있는 시장가격이 3개 이상 필요합니다")
+    d1 = (np.log(S / Ks) + (r - q + 0.5 * ivs**2) * T) / (ivs * np.sqrt(T))
+    vega = np.maximum(S * np.exp(-q * T) * norm.pdf(d1) * np.sqrt(T), 1e-8 * S)
+
+    def unpack(z):
+        p = dict(fixed)
+        p.update(dict(zip(free, z)))
+        if "theta" not in p:
+            p["theta"] = p["v0"]
+        return p
+
+    def resid(z):
+        p = unpack(z)
+        model = np.array([heston_price(S, k, T, r, q=q, option=o, **p) for k, o in zip(Ks, options)])
+        return (model - prices) / vega
+
+    lo = [bounds[k][0] for k in free]
+    hi = [bounds[k][1] for k in free]
+    z0 = np.clip([x0[k] for k in free], lo, hi)
+    res = least_squares(resid, z0, bounds=(lo, hi), max_nfev=max_nfev, x_scale="jac")
+    if not res.success:
+        raise ValueError("지정된 반복 횟수 안에 보정이 수렴하지 않았습니다.")
+    p = unpack(res.x)
+    modeled_ivs = np.array([
+        implied_vol(heston_price(S, k, T, r, q=q, option=o, **p), S, k, T, r, q, o)
+        for k, o in zip(Ks, options)
+    ])
+    if not np.all(np.isfinite(modeled_ivs)):
+        raise ValueError("보정한 가격에서 내재변동성을 계산하지 못했습니다.")
+    rmse = float(np.sqrt(np.mean((modeled_ivs - ivs)**2)))
+    return p, rmse
+
+

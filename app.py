@@ -24,6 +24,7 @@ from models import (
     mc_price, mc_convergence, mc_sample_paths,
     payoff, put_call_parity_gap,
     heston_price, heston_mc, heston_smile, implied_vol,
+    fd_grid, ftcs_min_steps, otm_smile, calibrate_heston,
 )
 
 COLORS = {"bs": "#2563eb", "bin": "#ea580c", "mc": "#16a34a", "anti": "#9333ea", "k": "#6b7280"}
@@ -135,7 +136,7 @@ def apply_stock(code, name, market):
 
 
 def reset_market_comparison():
-    for key in ("chain", "chain_applied", "mkt_price", "mkt_table", "live_price", "live_quote"):
+    for key in ("chain", "chain_applied", "mkt_price", "mkt_table", "live_price", "live_quote", "surface_market", "heston_fit"):
         st.session_state.pop(key, None)
 
 
@@ -153,9 +154,15 @@ def cached_heston_mc(S, K, T, r, q, option, hp, seed):
     return heston_mc(S, K, T, r, q=q, option=option, **dict(hp), n_paths=60_000, steps_per_year=100, seed=seed)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(max_entries=256, show_spinner=False)
 def cached_heston_smile(S, T, r, q, hp):
     return heston_smile(S, T, r, q, **dict(hp))
+
+
+@st.cache_data(max_entries=32, show_spinner="만기별 헤스톤 내재변동성을 계산하는 중...")
+def cached_heston_surface(S, maturities, r, q, hp):
+    slices = [cached_heston_smile(S, T, r, q, hp) for T in maturities]
+    return slices[0][0], np.stack([ivs for _, ivs in slices])
 
 
 def live_toggled():
@@ -201,6 +208,7 @@ def load_krx_chain():
     """'옵션 시세 불러오기' 버튼: 한국은 KRX Open API(전일 종가), 미국은 Yahoo Finance(약 15분 지연)"""
     stk = st.session_state.get("stock")
     st.session_state["chain_applied"] = None
+    st.session_state.pop("surface_market", None)
     try:
         if is_crypto(stk["market"]):
             df, index_price, asof = fetch_deribit_chain(stk["code"])
@@ -272,6 +280,36 @@ def apply_chain(ym, right, include_zero):
     st.session_state["chain_applied"] = {"day": ch["day"], "sday": sday, "S0": S0, "expiry": expiry, "days": days,
                                          "right": right, "n": len(sub), "K": float(atm["K"]), "error": None,
                                          "kind": ch["kind"]}
+
+
+@st.cache_data(show_spinner="격자를 푸는 중...", max_entries=6)
+def cached_fd(S, K, T, r, sigma, q, option, method, american, M, N, mult):
+    t0 = time.perf_counter()
+    g = fd_grid(S, K, T, r, sigma, q, option, method, american, M, N, mult)
+    g["ms"] = (time.perf_counter() - t0) * 1000
+    return g
+
+
+def us_market_iv_points(code, expiries, spot, day, r, q):
+    """미국 옵션의 양방향 호가 중간값 → 만기·행사가별 유럽형 환산 IV."""
+    valid = sorted({e for e in expiries if 2 <= (dt.date.fromisoformat(e) - day).days <= 400})
+    picks = [valid[i] for i in np.linspace(0, len(valid) - 1, min(6, len(valid))).round().astype(int)]
+    points, errors = [], []
+    for expiry in picks:
+        try:
+            chain = cached_us_chain(code, expiry)
+        except Exception:
+            errors.append(expiry)
+            continue
+        days = (dt.date.fromisoformat(expiry) - day).days
+        bids, asks = chain["매수호가"], chain["매도호가"]
+        eligible = (bids > 0) & (asks >= bids) & chain["K"].between(spot * 0.7, spot * 1.3)
+        quotes = otm_smile(chain[eligible], spot * np.exp((r - q) * days / 365))
+        for strike, bid, ask, right in zip(quotes["K"], quotes["매수호가"], quotes["매도호가"], quotes["권리"]):
+            iv = implied_vol((bid + ask) / 2, spot, strike, days / 365, r, q, right)
+            if np.isfinite(iv):
+                points.append((strike, days, iv * 100))
+    return points, errors
 
 
 def hex_to_rgba(hex_color, alpha):
@@ -578,7 +616,7 @@ if live:
 
     live_ticker()
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["① 가격 비교", "② 수렴 과정", "③ 원리 보기", "④ 델타", "⑤ 시장가격과 비교"])
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["① 가격 비교", "② 수렴 과정", "③ 원리 보기", "④ 델타", "⑤ 시장가격과 비교", "⑥ 유한차분법"])
 
 # ===============================================================
 # ① 가격 비교
@@ -703,6 +741,56 @@ with tab1:
             "실제 시장 옵션 가격도 이런 모양을 보이는데, σ가 하나뿐인 블랙-숄즈로는 설명할 수 없어서 실무에서 헤스톤 같은 모형을 씁니다. "
             "사이드바에서 ρ를 0으로, ξ를 0.01로 바꾸면 곡선이 평평해지며 블랙-숄즈와 같아집니다."
         )
+
+        if st.checkbox("만기별 내재변동성 3D로 보기", key="heston_3d"):
+            maturities = tuple(sorted({7 / 365, 14 / 365, 30 / 365, 60 / 365,
+                                       90 / 365, 180 / 365, 1.0, T}))
+            days = np.array(maturities) * 365
+            strikes, iv_surface = cached_heston_surface(S, maturities, r, q, HP_KEY)
+            surface = go.Figure(go.Surface(
+                x=strikes, y=days, z=iv_surface * 100, colorscale="Viridis",
+                colorbar=dict(title="IV (%)"), connectgaps=False,
+                hovertemplate="행사가 %{x:,.2f}<br>잔존일수 %{y:.1f}일<br>IV %{z:.2f}%<extra></extra>",
+                showscale=True,
+            ))
+            surface.add_trace(go.Scatter3d(
+                x=Ks, y=np.full(Ks.shape, T * 365), z=ivs * 100,
+                mode="lines+markers", name=f"위 2D 그래프 · {T * 365:.1f}일",
+                line=dict(color="#d946ef", width=7), marker=dict(size=3),
+            ))
+            chain = st.session_state.get("chain") or {}
+            if stock and chain.get("kind") == "US":
+                market_key = (stock["code"], chain["S0"], chain["day"], r, q)
+                if st.button("미국 옵션 호가로 시장 IV 점 가져오기"):
+                    with st.spinner("여러 만기의 호가를 조회하는 중..."):
+                        st.session_state["surface_market"] = (
+                            market_key, *us_market_iv_points(stock["code"], chain["expiries"], chain["S0"], chain["day"], r, q),
+                        )
+                snapshot = st.session_state.get("surface_market")
+                if snapshot and snapshot[0] == market_key:
+                    _, points, errors = snapshot
+                    if points:
+                        market_strike, market_days, market_iv = np.asarray(points).T
+                        surface.add_trace(go.Scatter3d(
+                            x=market_strike, y=market_days, z=market_iv, mode="markers",
+                            name="시장 IV (중간호가)", marker=dict(color="#f59e0b", size=4),
+                        ))
+                        st.caption(f"시장 IV는 조회한 기초자산 가격 {chain['S0']:,.2f} 기준입니다. "
+                                   "미국형 개별주식 옵션은 유럽형 공식으로 역산한 근사값입니다.")
+                    else:
+                        st.info("양방향 호가에서 계산할 수 있는 시장 IV가 없습니다.")
+                    if errors:
+                        st.caption("조회 실패 만기 · " + ", ".join(errors))
+            else:
+                st.caption("시장 IV 점을 보려면 미국 종목의 옵션 만기를 ⑤ 탭에서 먼저 불러오세요.")
+            surface.update_layout(
+                height=550, margin=dict(l=0, r=0, t=15, b=0),
+                scene=dict(xaxis_title="행사가 K", yaxis_title="만기까지 남은 일수",
+                           zaxis_title="내재변동성 (%)"),
+            )
+            st.plotly_chart(surface, key="heston_iv_surface")
+            st.caption("같은 헤스톤 설정에서 만기와 행사 가격을 바꿔 계산한 모형 IV입니다. "
+                       "보라색 선은 위 2D 그래프의 만기입니다. IV를 구하지 못한 점은 비워 둡니다.")
 
     with st.expander("네 방법 한 줄 요약"):
         st.markdown(
@@ -878,7 +966,7 @@ with tab5:
     st.subheader("옵션 시세 불러오기")
     if not stock:
         st.info("먼저 사이드바에서 종목이나 지수를 불러오세요. 한국은 **코스피200**·삼성전자 등, 미국은 **AAPL**·**S&P500** 등, "
-                "코인은 **BTC**·**ETH**를 검색하면 됩니다. 그 기초자산의 옵션 시세를 가져옵니다.")
+                "코인은 자산 유형에서 선택하면 됩니다. 그 기초자산의 옵션 시세를 가져옵니다.")
     else:
         us_mode = is_us(stock["market"])
         crypto_mode = is_crypto(stock["market"])
@@ -1119,6 +1207,38 @@ with tab5:
                                  line=dict(color="#111827", width=2), marker=dict(size=9)))
         fig.add_trace(go.Scatter(x=res["행사가격"], y=res["헤스톤 내재변동성"] * 100, mode="lines", name="헤스톤",
                                  line=dict(color=COLORS["anti"], width=2)))
+        with st.expander("시장가격으로 헤스톤 보정"):
+            st.caption("같은 만기의 가격으로 v₀·ξ·ρ를 맞춥니다. κ는 고정하고 θ는 v₀와 같게 둡니다. "
+                       "아래 오차는 이 만기의 보정에 사용한 데이터에서 계산합니다.")
+            valid = res[np.isfinite(res["시장 내재변동성"])].drop_duplicates("행사가격")
+            fitting = valid.iloc[np.linspace(0, len(valid) - 1, min(15, len(valid))).round().astype(int)]
+            fit_key = (S, T, r, q, option, HP_KEY, tuple(zip(res["행사가격"], res["시장가격"])))
+            if st.button("헤스톤 보정 실행", disabled=len(fitting) < 5):
+                try:
+                    with st.spinner("헤스톤 파라미터를 보정하는 중..."):
+                        params, rmse = calibrate_heston(
+                            S, T, r, q, fitting["행사가격"], fitting["시장가격"],
+                            [option] * len(fitting), x0=HP, fixed={"kappa": h_kappa},
+                        )
+                    prices = [heston_price(S, strike, T, r, q=q, option=option, **params)
+                              for strike in res["행사가격"]]
+                    fitted = [implied_vol(price, S, strike, T, r, q, option)
+                              for price, strike in zip(prices, res["행사가격"])]
+                    st.session_state["heston_fit"] = (fit_key, params, rmse, fitted)
+                except (ValueError, FloatingPointError) as error:
+                    st.session_state.pop("heston_fit", None)
+                    st.warning(str(error))
+            if len(fitting) < 5:
+                st.caption("서로 다른 행사가의 유효한 시장 IV가 5개 이상 필요합니다.")
+            fit = st.session_state.get("heston_fit")
+            if fit and fit[0] == fit_key:
+                _, params, rmse, fitted = fit
+                st.write(f"IV RMSE {rmse * 100:.2f}%p · 사용한 행사가 {len(fitting)}개")
+                st.json({name: round(float(value), 5) for name, value in params.items()})
+                fig.add_trace(go.Scatter(
+                    x=res["행사가격"], y=np.asarray(fitted) * 100, mode="lines", name="보정한 헤스톤",
+                    line=dict(color="#f59e0b", dash="dash"),
+                ))
         fig.add_hline(y=sigma * 100, line_dash="dash", line_color=COLORS["bs"], annotation_text=f"블랙-숄즈 σ = {sigma * 100:.1f}%")
         fig.add_vline(x=S, line_dash="dot", line_color=COLORS["k"], annotation_text="현재 주가")
         st.plotly_chart(base_layout(fig, "행사가격 K", "내재변동성 (%)", height=380))
@@ -1134,6 +1254,89 @@ with tab5:
             "사이드바의 헤스톤 파라미터(특히 ρ, ξ)를 움직여 보라색 선을 검은 점에 가깝게 맞춰 보세요. "
             "실무에서는 이 작업을 최적화로 자동화하는데, 이를 캘리브레이션이라고 합니다."
         )
+
+
+with tab6:
+    st.subheader("유한차분법으로 푼 옵션 가격 곡면")
+    st.markdown(
+        "블랙-숄즈 공식을 쓰지 않고, 옵션 가격이 따르는 **편미분방정식**을 주가 × 시간 격자 위에서 직접 풉니다.  \n"
+        "τ를 만기까지 남은 시간이라 하면 ∂V/∂τ = ½σ²S²·∂²V/∂S² + (r−q)S·∂V/∂S − rV 이고, 만기(τ = 0)의 내재가치에서 출발해 "
+        "τ를 한 칸씩 늘려 가며 오늘(τ = T)의 가격까지 계산합니다."
+    )
+    if st.checkbox("유한차분법 격자 계산", key="show_fd"):
+        f1, f2, f3, f4 = st.columns(4)
+        fd_label = f1.radio("방법", options=["FTCS (명시적)", "BTCS (암시적)", "CN (크랭크-니컬슨)"], index=2, key="fd_method")
+        fd_M = f2.slider("주가 칸 수 M", min_value=20, max_value=400, value=150, step=10, key="fd_M")
+        fd_N = f3.slider("시간 칸 수 N", min_value=10, max_value=3000, value=200, step=10, key="fd_N")
+        fd_mult = f4.slider("격자 범위 (± k·σ√T)", min_value=3.0, max_value=8.0, value=5.0, step=0.5, key="fd_mult",
+                            help="만기까지 주가가 움직일 수 있는 범위(표준편차 σ√T의 몇 배)만큼만 격자로 덮습니다. 넓을수록 경계 오차는 줄고 칸은 성겨집니다.")
+        meth = fd_label.split()[0]
+        need_N = ftcs_min_steps(S, K, T, sigma, r, fd_M, fd_mult)
+        g = cached_fd(S, K, T, r, sigma, q, option, meth, american, fd_M, fd_N, fd_mult)
+        ref = (cached_binomial_price(S, K, T, r, sigma, q, option, 2000, True) if american else bs_price(**args, option=option))
+        ref_name = "이항모형 2000단계" if american else "블랙-숄즈 공식"
+
+        e1, e2, e3, e4 = st.columns(4)
+        e1.metric(f"{meth} 가격", fmt(g["price"]) if g["stable"] else "불안정")
+        e2.metric(f"기준값 ({ref_name})", fmt(ref))
+        e3.metric("오차", "-" if not g["stable"] else f"{g['price'] - ref:+.{max(dec, 4)}f}")
+        e4.metric("계산 시간", f"{g['ms']:.1f} ms")
+        if meth == "FTCS":
+            if fd_N < need_N:
+                st.error(f"**FTCS 불안정**: 안정 조건 λ = Δτ·(σ²M² + r) ≤ 1 인데 지금 λ = {g['lam']:.2f} 입니다. "
+                         f"시간 칸 수 N을 **{need_N} 이상**으로 늘리거나 BTCS·CN을 쓰세요. "
+                         "아래 곡면이 톱니처럼 튀거나 폭발하는 게 바로 수치적 불안정입니다.")
+            else:
+                st.success(f"FTCS 안정 조건 만족: λ = {g['lam']:.2f} ≤ 1 (N ≥ {need_N} 필요)")
+        else:
+            st.caption(f"{meth}는 암시적 방법이라 명시적 FTCS의 시간 간격 제한을 피하는 방법입니다. (같은 격자에서 FTCS라면 λ = {g['lam']:.2f}, N ≥ {need_N} 필요)")
+        if american:
+            st.caption("미국형은 매 시간 칸마다 '계속 보유 가치'와 '즉시 행사 가치' 중 큰 값을 택하는 투영하는 근사 방식으로 계산했습니다.")
+
+        Sg_, tau_, V_ = g["S"], g["tau"], g["V"]
+        si = np.arange(len(Sg_))
+        si = si[np.linspace(0, len(si) - 1, min(len(si), 70)).round().astype(int)]
+        ti = np.linspace(0, len(tau_) - 1, min(len(tau_), 60)).round().astype(int)
+        Z = V_[np.ix_(ti, si)].astype(float)
+        cap = 3 * max(S, K)
+        Z = np.where(np.isfinite(Z), np.clip(Z, -cap, cap), np.nan)
+        fig = go.Figure()
+        fig.add_trace(go.Surface(x=Sg_[si], y=tau_[ti] * 365, z=Z, colorscale="Viridis", opacity=0.95,
+                                 colorbar=dict(title="옵션 가치", len=0.7),
+                                 hovertemplate="S=%{x:,.2f}<br>남은 일수=%{y:.1f}<br>V=%{z:,.4f}<extra></extra>"))
+        if g["stable"]:
+            fig.add_trace(go.Scatter3d(x=[S], y=[T * 365], z=[g["price"]], mode="markers+text", text=["오늘 가격"],
+                                       marker=dict(size=6, color="#dc2626"), name="현재 S, 오늘"))
+        fig.update_layout(height=560, margin=dict(l=0, r=0, t=10, b=0), showlegend=False,
+                          scene=dict(xaxis_title="주가 S", yaxis_title="만기까지 남은 일수", zaxis_title="옵션 가치",
+                                     camera=dict(eye=dict(x=1.6, y=-1.6, z=0.9))))
+        st.plotly_chart(fig)
+        st.caption(f"격자: 주가 {px(g['Smin'])} ~ {px(g['Smax'])}를 {fd_M}칸(ΔS = {g['dS']:,.4g}), 시간을 {fd_N}칸(Δτ = {g['dt'] * 365:.3g}일)으로 나눴습니다. "
+                   "남은 일수 0인 가장자리가 만기의 내재가치(꺾인 직선)이고, 만기가 멀수록 시간가치가 붙어 곡면이 부드러워집니다. "
+                   "마우스로 돌려 볼 수 있습니다.")
+
+        rows_fd = []
+        for mth, order in (("FTCS", "Δτ 1차"), ("BTCS", "Δτ 1차"), ("CN", "Δτ 2차")):
+            gg = cached_fd(S, K, T, r, sigma, q, option, mth, american, fd_M, fd_N, fd_mult)
+            ok_ = np.isfinite(gg["price"])
+            rows_fd.append({"방법": mth, "가격": fmt(gg["price"]) if ok_ and gg["stable"] else "불안정",
+                            "오차": f"{gg['price'] - ref:+.6f}" if ok_ else "-",
+                            "계산 시간": f"{gg['ms']:.1f} ms", "안정": "예" if gg["stable"] else "아니오 (λ > 1)",
+                            "정확도": order + ", ΔS 2차", "특징": {"FTCS": "명시적, 빠르지만 조건부 안정",
+                                                              "BTCS": "암시적(삼중대각 연립방정식)",
+                                                              "CN": "FTCS와 BTCS의 평균, 암시적, 시간 방향 2차"}[mth]})
+        st.markdown(f"**세 방법 비교** (M = {fd_M}, N = {fd_N})")
+        st.dataframe(pd.DataFrame(rows_fd), hide_index=True)
+        if not american and g["stable"]:
+            band_ = (Sg_ > g["Smin"] + 2 * g["dS"]) & (Sg_ < g["Smax"] - 2 * g["dS"])
+            err_s = g["V"][-1][band_] - bs_price(Sg_[band_], K, T, r, sigma, q, option)
+            fig = go.Figure(go.Scatter(x=Sg_[band_], y=err_s, mode="lines", line=dict(color=COLORS["bin"], width=2),
+                                       name=f"{meth} − 블랙-숄즈"))
+            fig.add_hline(y=0, line_color=COLORS["k"])
+            fig.add_vline(x=K, line_dash="dash", line_color=COLORS["k"], annotation_text="K")
+            st.plotly_chart(base_layout(fig, "주가 S", "오차 (유한차분 − 공식)", height=280))
+            st.caption("격자 간격과 경계 설정에 따라 오차가 달라집니다.")
+
 
 st.divider()
 st.caption("모든 모형은 test_models.py 의 검증 테스트(교재 예제 재현, 풋콜패리티, 수렴, 경제적 상식)를 통과했습니다.")

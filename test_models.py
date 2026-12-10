@@ -157,3 +157,72 @@ def test_implied_vol_roundtrip():
 def test_bs_zero_volatility_returns_discounted_deterministic_payoff():
     assert bs_price(100, 100, 1, 0, 0, option="call") == 0
     assert bs_price(100, 105, 1, 0, 0, option="put") == 5
+
+
+from models import fd_grid, ftcs_min_steps, otm_smile, calibrate_heston
+
+FD = dict(S=100, K=100, T=1.0, r=0.05, sigma=0.2, q=0.0)
+
+
+@pytest.mark.parametrize("method", ["BTCS", "CN"])
+@pytest.mark.parametrize("option", ["call", "put"])
+def test_fd_implicit_matches_bs(method, option):
+    g = fd_grid(**FD, option=option, method=method, M=300, N=300)
+    assert g["price"] == pytest.approx(bs_price(**FD, option=option), abs=0.02)
+
+
+def test_fd_ftcs_stable_when_enough_steps():
+    N = ftcs_min_steps(FD["S"], FD["K"], FD["T"], FD["sigma"], FD["r"], 100)
+    g = fd_grid(**FD, method="FTCS", M=100, N=N)
+    assert g["stable"] and g["lam"] <= 1
+    assert g["price"] == pytest.approx(bs_price(**FD), abs=0.05)
+
+
+def test_fd_ftcs_blows_up_when_too_few_steps():
+    g = fd_grid(**FD, method="FTCS", M=100, N=50)       # λ ≫ 1
+    assert g["lam"] > 1 and not g["stable"]
+    good = fd_grid(**FD, method="CN", M=100, N=50)      # 같은 격자라도 CN 은 안정
+    assert good["stable"]
+
+
+def test_fd_cn_more_accurate_than_btcs_in_time():
+    bs = bs_price(**FD)
+    e_b = abs(fd_grid(**FD, method="BTCS", M=400, N=40)["price"] - bs)
+    e_c = abs(fd_grid(**FD, method="CN", M=400, N=40)["price"] - bs)
+    assert e_c < e_b
+
+
+def test_fd_american_put_matches_binomial():
+    fd = fd_grid(**FD, option="put", method="BTCS", american=True, M=300, N=600)["price"]
+    bin_ = binomial_price(**FD, option="put", steps=2000, american=True)
+    assert fd == pytest.approx(bin_, abs=0.03)
+    assert fd > bs_price(**FD, option="put")
+
+
+# 7. 스마일 분석 ------------------------------------------------------
+def test_otm_smile_picks_puts_below_and_calls_above():
+    import pandas as pd
+    ch = pd.DataFrame({"권리": ["call", "put"] * 3, "K": [90, 90, 100, 100, 110, 110], "종가": range(6)})
+    sm = otm_smile(ch, 100.0)
+    assert list(zip(sm["K"], sm["권리"])) == [(90, "put"), (100, "call"), (110, "call")]
+
+
+def test_calibrate_heston_recovers_parameters():
+    S, T, r, q = 100.0, 0.5, 0.03, 0.0
+    true = dict(v0=0.05, theta=0.05, kappa=2.0, xi=0.7, rho=-0.6)
+    Ks = np.linspace(80, 120, 9)
+    opts = ["put" if k < S else "call" for k in Ks]
+    prices = [heston_price(S, k, T, r, q=q, option=o, **true) for k, o in zip(Ks, opts)]
+    p, rmse = calibrate_heston(S, T, r, q, Ks, prices, opts, x0=dict(v0=0.03, xi=0.3, rho=-0.2), fixed={"kappa": 2.0})
+    assert rmse < 1e-3
+    assert p["rho"] == pytest.approx(-0.6, abs=0.05) and p["xi"] == pytest.approx(0.7, abs=0.08)
+
+
+@pytest.mark.parametrize("S,K,T,r,v", [(151985, 152000, 19.3 / 365, 0.0, 0.49), (913.1, 912.5, 6 / 365, 0.0287, 0.2),
+                                       (80, 100, 0.25, 0.03, 0.3), (100, 110, 1 / 12, 0.03, 0.25)])
+@pytest.mark.parametrize("option", ["call", "put"])
+def test_fd_short_maturities_accurate(S, K, T, r, v, option):
+    # 만기가 짧아도 격자가 주가 근처를 촘촘히 덮으므로 공식과 0.5% 이내 (또는 아주 작은 가격이면 절대오차)
+    bs = bs_price(S, K, T, r, v, 0.0, option)
+    g = fd_grid(S, K, T, r, v, 0.0, option, "CN", False, 200, 200)
+    assert abs(g["price"] - bs) < max(0.005 * bs, 1e-3 * S)

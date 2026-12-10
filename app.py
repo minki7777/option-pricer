@@ -83,6 +83,8 @@ def sidebar_number(label, key, default, *, min_value=None, max_value=None, step,
 
     def update():
         st.session_state[key] = st.session_state[widget_key]
+        if key in ("q_pct", "r_pct"):
+            st.session_state[f"{key}_manual"] = True
 
     return widget(
         label, min_value=min_value, max_value=max_value, step=step,
@@ -153,6 +155,8 @@ def apply_stock(code, name, market):
 
 
 def reset_market_comparison():
+    st.session_state.pop("q_pct_manual", None)
+    st.session_state.pop("r_pct_manual", None)
     for key in ("chain", "chain_applied", "mkt_price", "mkt_table", "live_price", "live_quote", "surface_market", "heston_fit"):
         st.session_state.pop(key, None)
 
@@ -287,6 +291,8 @@ def apply_chain(ym, right, include_zero):
     st.session_state["S"] = float(S0)
     st.session_state["T"] = days / 365
     if ch["kind"] == "CRYPTO":
+        st.session_state.pop("q_pct_manual", None)
+        st.session_state.pop("r_pct_manual", None)
         st.session_state["r_pct"] = float(np.log(atm["기초자산(선물)"] / S0) / (days / 365) * 100)
         st.session_state["q_pct"] = 0.0
     st.session_state["K"] = float(atm["K"])
@@ -561,20 +567,37 @@ if stock:
                         else f"{stock['asof']:%Y-%m-%d} 일봉" if is_crypto(stock["market"])
                         else f"{stock['asof']:%Y-%m-%d} 종가")
             m1.caption(f"{when} · {stock['price_source']}")
-        if stock.get("q") is not None:
-            m2.metric("배당수익률 q", f"{stock['q'] * 100:.2f}%")
+        q_manual = st.session_state.get("q_pct_manual", False)
+        r_manual = st.session_state.get("r_pct_manual", False)
+        m2.metric("배당수익률 q", f"{q * 100:.2f}%")
+        if q_manual:
+            m2.caption("직접 입력")
+        elif stock.get("q") is None:
+            m2.caption("기본값 · 사이드바에서 조정")
+        else:
             m2.caption(stock.get("q_source") if is_crypto(stock["market"]) else "최근 1년 주당배당금 합계 ÷ 현재가")
+
+        m3.metric("모형 금리 r" if is_crypto(stock["market"]) else "무위험이자율 r", f"{r * 100:.2f}%")
+        if r_manual:
+            m3.caption("직접 입력")
+        elif (st.session_state.get("chain_applied") or {}).get("kind") == "CRYPTO":
+            m3.caption("옵션 체인의 선도·지수가격으로 계산")
+        elif stock.get("r") is None:
+            m3.caption("기본값 · 사이드바에서 조정")
         else:
-            m2.metric("배당수익률 q", "직접 입력")
-        if stock.get("r") is not None:
-            m3.metric("무위험이자율 r", f"{stock['r']:.2f}%")
-            m3.caption(f"{stock.get('r_source', '')} · {stock['r_date'][:4]}-{stock['r_date'][4:6]}-{stock['r_date'][6:]}")
-        else:
-            m3.metric("무위험이자율 r", "직접 입력")
+            date = stock["r_date"]
+            m3.caption(f"{stock.get('r_source', '')} · {date[:4]}-{date[4:6]}-{date[6:]}")
         m4.metric("변동성 σ (추정)", f"{stock['sigma'] * 100:.1f}%")
         m4.caption(f"과거 1년 일별 수익률로 추정 · {stock.get('history_source', '')}")
-        for w in stock.get("warnings", []):
-            st.warning(w)
+        for warning in stock.get("warnings", []):
+            if warning.startswith(("지수 배당수익률", "배당 정보를 못")):
+                if not q_manual:
+                    st.warning("배당수익률을 자동으로 채우지 못했습니다. 사이드바에서 조정할 수 있습니다.")
+            elif warning.startswith("무위험이자율을 못"):
+                if not r_manual:
+                    st.warning("금리를 자동으로 불러오지 못했습니다. 사이드바에서 조정할 수 있습니다.")
+            else:
+                st.warning(warning)
         st.caption(f"행사가격은 현재가에 가까운 {px(atm_strike(stock['price'], stock['market']))}(등가격)으로 자동 설정했습니다. "
                    "만기와 행사가격은 사이드바에서 정하세요.")
 

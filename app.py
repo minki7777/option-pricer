@@ -7,7 +7,7 @@
 """
 
 import datetime as dt
-import inspect
+from zoneinfo import ZoneInfo
 import time
 
 import numpy as np
@@ -15,15 +15,15 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from market_data import (search_us_online, close_on, fetch_deribit_chain, fetch_krx_options, fetch_listing, fetch_live_quote,
-                         fetch_us_chain, fetch_us_expiries, find_in_listing, is_any_index, is_crypto, is_index, is_us,
-                         load_stock, fetch_us_listing, build_search_options,
+from market_data import (load_us_static, US_POPULAR, close_on, fetch_deribit_chain, fetch_krx_options, fetch_live_quote,
+                         fetch_us_chain, fetch_us_expiries, is_any_index, is_crypto, is_index, is_us,
+                         load_stock,
                          parse_market_quotes, round_strike, second_thursday)
 from models import (
     bs_price, bs_delta,
     binomial_price, binomial_tree, binomial_convergence, binomial_delta,
     mc_price, mc_convergence, mc_sample_paths,
-    put_call_parity_gap,
+    payoff, put_call_parity_gap,
     heston_price, heston_mc, heston_smile, implied_vol,
     fd_grid, ftcs_min_steps, otm_smile, skew_metrics, smile_shape, calibrate_heston, heston_iv_surface,
     bs_greeks, numeric_greeks, binomial_greeks,
@@ -54,26 +54,15 @@ def cached_binomial_price(S, K, T, r, sigma, q, option, steps, american):
     return binomial_price(S, K, T, r, sigma, q, option, steps, american)
 
 
-@st.cache_data(ttl=24 * 3600, show_spinner=False)
-def cached_listing():
-    return fetch_listing()
-
-
-@st.cache_data(ttl=24 * 3600, show_spinner="종목 목록을 준비하는 중...")
+@st.cache_data(show_spinner=False)
 def cached_search_options():
-    kr, kr_src = fetch_listing()
-    us, us_src = fetch_us_listing()
-    return build_search_options(kr, us), f"검색 목록: 한국 {kr_src} · {us_src}"
-
-
-# 자동완성: Streamlit 1.45+ 는 목록에 없는 글자도 입력 가능(accept_new_options), 새 버전은 앞글자 검색(filter_mode)
-_SB_PARAMS = inspect.signature(st.selectbox).parameters
-SEARCH_KW = {k: v for k, v in (("accept_new_options", True), ("filter_mode", "prefix")) if k in _SB_PARAMS}
-
-
-@st.cache_data(ttl=24 * 3600, show_spinner=False)
-def cached_us_search(query):
-    return search_us_online(query)
+    listing = load_us_static()
+    priority = {"AAPL": 0, "MSFT": 1, "NVDA": 2, "AMZN": 3, "TSLA": 4}
+    rows = sorted(listing.itertuples(index=False, name=None),
+                  key=lambda row: (priority.get(row[0], len(priority)), row[0]))
+    return {code: " · ".join(dict.fromkeys(filter(None, (
+        code, US_POPULAR.get(code, ("", []))[0], name,
+    )))) for code, name in rows}
 
 
 @st.cache_data(ttl=3600, show_spinner="시장 데이터를 불러오는 중...")
@@ -91,6 +80,25 @@ def ecos_key_from_secrets():
 DEFAULTS = {"S": 100.0, "K": 100.0, "T": 1.0, "r_pct": 3.0, "sigma_pct": 20.0, "q_pct": 0.0}
 for k_, v_ in DEFAULTS.items():
     st.session_state.setdefault(k_, v_)
+
+
+def sidebar_number(label, key, default, *, min_value=None, max_value=None, step, help=None, format=None):
+    """한 계산값을 입력칸과 슬라이더에서 공유한다."""
+    direct = min_value is None or st.session_state["sidebar_input_mode"] == "직접 입력"
+    widget = st.number_input if direct else st.slider
+    input_kind = "unbounded" if min_value is None else "number" if direct else "slider"
+    widget_key = f"_sidebar_{key}_{input_kind}"
+    st.session_state[widget_key] = st.session_state.setdefault(key, default)
+
+    def update():
+        st.session_state[key] = st.session_state[widget_key]
+        if key in ("q_pct", "r_pct"):
+            st.session_state[f"{key}_manual"] = True
+
+    return widget(
+        label, min_value=min_value, max_value=max_value, step=step,
+        key=widget_key, on_change=update, help=help, format=format,
+    )
 
 
 def clamp(x, lo, hi):
@@ -147,6 +155,12 @@ def apply_stock(code, name, market):
     st.session_state["S"] = float(data["price"])
     st.session_state["K"] = float(atm_strike(float(data["price"]), market))
     st.session_state["chain"] = None
+    st.session_state["live"] = False
+    for key in ("q_pct_manual", "r_pct_manual", "us_multi", "chain_applied",
+                "mkt_price", "mkt_table", "calib_err", "live_quote", "live_price"):
+        st.session_state.pop(key, None)
+    for key in ("r_pct", "q_pct", "sigma_pct", "T"):
+        st.session_state[key] = DEFAULTS[key]
     st.session_state["smile_src"] = None
     st.session_state["calib_params"] = None
     st.session_state["calib_msg"] = None
@@ -159,6 +173,9 @@ def apply_stock(code, name, market):
 
 
 def clear_stock():
+    for key in ("search_pick", "q_pct_manual", "r_pct_manual", "chain", "us_multi",
+                "chain_applied", "smile_src", "calib_params", "calib_msg", "calib_err", "mkt_price", "mkt_table"):
+        st.session_state.pop(key, None)
     st.session_state["stock"] = None
     st.session_state["live"] = False
     st.session_state["load_error"] = None
@@ -229,9 +246,20 @@ def load_krx_chain():
                                          "loaded_at": dt.datetime.now()}
         elif is_us(stk["market"]):
             exps = cached_us_expiries(stk["code"])
-            quote = fetch_live_quote(stk["code"], stk["market"])
-            st.session_state["chain"] = {"kind": "US", "expiries": exps, "day": dt.date.today(),
-                                         "S0": quote["price"], "svc": "Yahoo Finance (약 15분 지연)", "error": None}
+            day = dt.datetime.now(ZoneInfo("America/New_York")).date()
+            exps = sorted(e for e in exps if dt.date.fromisoformat(e) > day)
+            if not exps:
+                raise ValueError("남은 만기 목록이 비어 있습니다.")
+            try:
+                quote = fetch_live_quote(stk["code"], stk["market"])
+                spot = quote["price"]
+                source = quote["source"]
+            except Exception:
+                spot = stk["price"]
+                source = f"{stk['price_source']} ({stk['asof']:%Y-%m-%d} 저장값)"
+            st.session_state["chain"] = {"kind": "US", "expiries": exps, "day": day,
+                                         "S0": spot, "svc": f"Yahoo Finance 옵션 · 기초가격 {source}", "error": None}
+            st.session_state.pop("us_multi", None)
         else:
             key = st.session_state.get("krx_key", "") or krx_key_default()
             df, day, svc = cached_krx_options(key, stk["name"], stk["market"])
@@ -321,7 +349,7 @@ def cached_heston_surface(S, r, q, hp, days, mny):
 def load_us_multi():
     """미국: 만기 여러 개의 체인을 한 번에 받아 둔다 (곡면·스큐용, 최대 8개)"""
     ch, stk = st.session_state.get("chain"), st.session_state.get("stock")
-    today = dt.date.today()
+    today = ch["day"]
     picks = [e for e in ch["expiries"] if 2 <= (dt.date.fromisoformat(e) - today).days <= 400]
     if len(picks) > 8:
         picks = [picks[int(i)] for i in np.linspace(0, len(picks) - 1, 8).round()]
@@ -357,17 +385,52 @@ def chain_expiry_items(ch, stk, r, q, max_n=8):
     return [(e, d, S0, days, rr, qq) for e, d, S0, days in items[:max_n]]
 
 
+SNAPSHOT_COLUMNS = ("symbol", "as_of", "spot", "expiry", "strike", "right", "bid", "ask")
+
+
+def snapshot_iv_points(uploaded, r, q):
+    data = pd.read_csv(uploaded, usecols=SNAPSHOT_COLUMNS, dtype={"symbol": str})
+    if data.empty or data.isna().any().any():
+        raise ValueError("CSV가 비어 있거나 필수 값이 빠졌습니다.")
+    for key in ("symbol", "as_of", "spot"):
+        if data[key].nunique() != 1:
+            raise ValueError("종목·조회일·기초가격이 같은 호가를 한 파일에 넣어 주세요.")
+    symbol, as_of, spot = data[["symbol", "as_of", "spot"]].iloc[0]
+    day = dt.date.fromisoformat(str(as_of))
+    spot = float(spot)
+    if not np.isfinite(spot) or spot <= 0:
+        raise ValueError("기초가격 spot은 양수여야 합니다.")
+    data["right"] = data["right"].str.lower().str.strip()
+    if not data["right"].isin(["put", "call"]).all():
+        raise ValueError("right는 call 또는 put으로 입력해 주세요.")
+    data = data.rename(columns={"strike": "K", "right": "권리", "bid": "매수호가", "ask": "매도호가"})
+    for field in ("K", "매수호가", "매도호가"):
+        data[field] = pd.to_numeric(data[field], errors="raise")
+    data = data.drop_duplicates(["expiry", "K", "권리"])
+    items = [(str(e), frame, spot, (dt.date.fromisoformat(str(e)) - day).days, r, q)
+             for e, frame in data.groupby("expiry", sort=True)]
+    points = market_surface_points({"kind": "US", "items": items}, None, r, q)
+    return points, f"{symbol} · {day:%Y-%m-%d} · 기준 주가 {spot:,.2f}"
+
+
 def market_surface_points(ch, stk, r, q):
     """불러온 옵션 체인에서 만기별 외가격 스마일 점들(머니니스, IV)을 만든다"""
     out = []
-    for e, d, S0, days, rr, qq in chain_expiry_items(ch, stk, r, q):
+    items = ch["items"] if "items" in ch else chain_expiry_items(ch, stk, r, q)
+    for e, d, S0, days, rr, qq in items:
+        if days <= 0 or d.empty:
+            continue
+        if ch["kind"] == "US":
+            d = d[np.isfinite(d[["매수호가", "매도호가"]]).all(axis=1)
+                  & (d["매수호가"] > 0) & (d["매도호가"] >= d["매수호가"])].copy()
+            d["종가"] = (d["매수호가"] + d["매도호가"]) / 2
         T_ = days / 365
         sm = otm_smile(d[(d["종가"] > 0) & (d["K"] > S0 * 0.7) & (d["K"] < S0 * 1.3)], S0)
         if sm.empty:
             continue
         iv = np.array([implied_vol(p, S0, k, T_, rr, qq, o) for p, k, o in zip(sm["종가"], sm["K"], sm["권리"])])
         ok = np.isfinite(iv)
-        if ok.sum() >= 3:
+        if ok.any():
             out.append({"exp": e, "days": float(days), "S0": S0, "K": sm["K"].values[ok], "m": sm["K"].values[ok] / S0,
                         "iv": iv[ok], "T": T_, "r": rr, "q": qq})
     return out
@@ -420,42 +483,101 @@ def base_layout(fig, x_title, y_title, height=420):
 # ---------------------------------------------------------------
 # 사이드바: 옵션 조건
 # ---------------------------------------------------------------
+def show_strategy():
+    st.title("옵션 전략 손익")
+    st.caption("콜과 풋을 각각 1계약 매수하고 같은 만기까지 보유하는 시나리오입니다. "
+               "초기 행사가와 프리미엄은 예시이며 모든 금액은 포인트 기준입니다.")
+
+    left, right = st.columns(2)
+    spot = left.number_input("기준 지수", min_value=0.01, value=351.2, step=0.1)
+    strategy = right.radio("매수 전략", ["스트래들", "스트랭글"], horizontal=True, key="strategy_kind")
+    with st.expander("후보 행사가 편집"):
+        strike_text = st.text_input(
+            "같은 만기의 행사가를 쉼표로 구분해 입력",
+            value="340, 342.5, 345, 347.5, 350, 352.5, 355, 357.5, 360",
+        )
+
+    try:
+        strikes = sorted({float(item.strip()) for item in strike_text.split(",")})
+        if any(not np.isfinite(strike) or strike <= 0 for strike in strikes):
+            raise ValueError
+    except ValueError:
+        st.error("행사가는 양수만 입력해 주세요. 예시 347.5, 350, 352.5")
+        return
+
+    below = [strike for strike in strikes if strike < spot]
+    above = [strike for strike in strikes if strike > spot]
+    if strategy == "스트래들":
+        nearest = min(strikes, key=lambda strike: abs(strike - spot))
+        candidates = [nearest] if nearest == spot else (
+            below[-1:] + above[:1]
+        )
+        with st.expander("스트래들 행사가 조절"):
+            call_strike = put_strike = st.selectbox(
+                "콜·풋 공통 행사가", candidates, index=candidates.index(nearest),
+                format_func=lambda strike: f"{strike:g}",
+                key=f"straddle_strike_{tuple(candidates)}_{nearest}",
+            )
+    else:
+        if not below or not above:
+            st.info("스트랭글을 구성하려면 후보 목록에 기준 지수보다 낮은 행사가와 높은 행사가가 모두 필요합니다.")
+            return
+        put_strike = left.selectbox("OTM 풋 행사가", below[::-1], format_func=lambda strike: f"{strike:g}")
+        call_strike = right.selectbox("OTM 콜 행사가", above, format_func=lambda strike: f"{strike:g}")
+
+    st.write(f"풋 **{put_strike:g}** 매수 · 콜 **{call_strike:g}** 매수")
+    put_col, call_col = st.columns(2)
+    put_premium = put_col.number_input(
+        "풋 매수 프리미엄", min_value=0.0, value=3.0, step=0.1,
+        key=f"put_premium_{strategy}_{put_strike}",
+    )
+    call_premium = call_col.number_input(
+        "콜 매수 프리미엄", min_value=0.0, value=4.0, step=0.1,
+        key=f"call_premium_{strategy}_{call_strike}",
+    )
+
+    cost = call_premium + put_premium
+    lower = put_strike - cost
+    upper = call_strike + cost
+    cost_col, loss_col, break_col = st.columns(3)
+    cost_col.metric("총 진입 비용", f"{cost:,.2f}p")
+    loss_col.metric("최대 손실액", f"{cost:,.2f}p")
+    if cost == 0:
+        breakeven = f"{put_strike:,.2f}~{call_strike:,.2f}" if put_strike != call_strike else f"{call_strike:,.2f}"
+    else:
+        breakeven = f"{lower:,.2f} / {upper:,.2f}" if lower >= 0 else f"{upper:,.2f}"
+    break_col.metric("만기 손익분기", breakeven)
+
+    padding = 0.15 * spot
+    lo = max(0.0, min(lower, spot) - padding)
+    hi = max(upper, spot) + padding
+    terminal = np.unique(np.r_[np.linspace(lo, hi, 200), put_strike, call_strike])
+    profit = payoff(terminal, call_strike, "call") + payoff(terminal, put_strike, "put") - cost
+    fig = go.Figure(go.Scatter(x=terminal, y=profit, name="만기 순손익", mode="lines"))
+    fig.add_hline(y=0, line_dash="dash", line_color="gray")
+    if lower >= 0:
+        fig.add_vline(x=lower, line_dash="dot")
+    if upper != lower:
+        fig.add_vline(x=upper, line_dash="dot")
+    st.plotly_chart(base_layout(fig, "만기 지수", "순손익 (p)"), use_container_width=True)
+    st.caption("순손익은 콜·풋의 만기 지급액 합계에서 매수 프리미엄을 뺀 값입니다. 수수료는 제외합니다.")
+
+
+if st.sidebar.radio("분석 화면", ["가격모형 비교", "전략 손익"], key="analysis_screen") == "전략 손익":
+    show_strategy()
+    st.stop()
+
+
 with st.sidebar:
-    st.header("종목 불러오기")
-    listing, listing_src = cached_listing()
-    search_df, search_src = cached_search_options()
-    lab2row = dict(zip(search_df["Label"], zip(search_df["Code"], search_df["Name"], search_df["Market"])))
-    picked = st.selectbox(
-        "종목 검색", options=list(search_df["Label"]), index=None, key="search_pick",
-        placeholder="앞글자 입력: TS, 0059, 삼성, 코스피200, BTC …",
-        help="티커(미국)·6자리 코드(한국)·종목 이름의 앞글자를 치면 그 글자로 시작하는 종목이 바로 나옵니다. "
-             "목록에 없으면 이름을 끝까지 치고 Enter를 누르면 네이버에서 찾아봅니다.",
-        **SEARCH_KW)
-    rows = []
-    if picked in lab2row:
-        rows = [lab2row[picked]]
-    elif picked:     # 목록에 없는 글자를 직접 입력한 경우: 이름 포함 검색 + 네이버 미국 종목 검색
-        query = str(picked)
-        matches = find_in_listing(query, listing).head(30)
-        if len(query.strip()) >= 2 and not (matches["Market"] != "US").any() \
-                and not set(matches["Code"]) - {query.strip().upper().replace(" ", "")}:
-            try:
-                online = cached_us_search(query.strip())
-                matches = pd.concat([online, matches[~matches["Code"].isin(online["Code"])]], ignore_index=True)
-            except Exception:  # noqa: BLE001
-                pass
-        if matches.empty:
-            st.caption("검색 결과가 없습니다. 한국은 종목명·6자리 코드, 미국은 티커(예: 테슬라 → TSLA)로도 검색해 보세요.")
-        rows = list(matches[["Code", "Name", "Market"]].itertuples(index=False, name=None))
-    if rows:
-        pick = 0
-        if len(rows) > 1:
-            pick = st.selectbox("종목 선택", options=range(len(rows)),
-                                format_func=lambda i: f"{rows[i][1]} ({rows[i][0]}, {rows[i][2]})")
-        st.text_input("ECOS API 키 (선택)", key="ecos_key", type="password",
-                      help="한국은행 ECOS에서 무료로 발급. 비워 두면 공개 sample 키로 시도하고, 실패하면 직접 입력합니다.")
-        st.button("불러와서 채우기", type="primary", on_click=apply_stock, args=rows[pick])
-    st.caption(search_src)
+    st.radio("수치 입력 방식", ["직접 입력", "슬라이더"], horizontal=True, key="sidebar_input_mode")
+    st.header("미국 주식 옵션")
+    listing = cached_search_options()
+    picked = st.selectbox("종목 검색", list(listing), index=None, key="search_pick",
+                          format_func=listing.get, placeholder="티커 또는 종목명 검색",
+                          help="검색창을 열면 AAPL·MSFT·NVDA·AMZN·TSLA가 먼저 나옵니다. 목록은 종목 검색용입니다.")
+    if picked:
+        st.button("불러와서 채우기", type="primary", on_click=apply_stock,
+                  args=(picked, listing[picked].split(" · ", 1)[-1], "US"))
     if st.session_state.get("stock"):
         st.toggle("실시간 시세 반영", key="live", on_change=live_toggled,
                   help="켜 두면 현재가를 주기적으로 다시 받아 모든 계산을 새로 합니다. 장 마감 후에는 마지막 체결가가 유지됩니다.")
@@ -476,9 +598,9 @@ with st.sidebar:
     T = st.number_input("만기 T (년)", min_value=0.002, max_value=5.0, step=0.05, format="%.3f", key="T",
                         help="30일이면 30/365 ≈ 0.082")
     st.caption(f"= 약 {T * 365:.0f}일")
-    r = st.slider("무위험이자율 r (%)", min_value=0.0, max_value=10.0, step=0.01, key="r_pct") / 100
-    sigma = st.slider("변동성 σ (%)", min_value=5.0, max_value=150.0, step=0.1, key="sigma_pct") / 100
-    q = st.slider("배당수익률 q (%)", min_value=0.0, max_value=10.0, step=0.01, key="q_pct") / 100
+    r = sidebar_number("무위험이자율 r (%)", "r_pct", 3.0, min_value=0.0, max_value=10.0, step=0.01) / 100
+    sigma = sidebar_number("변동성 σ (%)", "sigma_pct", 20.0, min_value=5.0, max_value=150.0, step=0.1) / 100
+    q = sidebar_number("배당수익률 q (%)", "q_pct", 0.0, min_value=0.0, max_value=10.0, step=0.01) / 100
 
     for k_, v_ in {"h_link": True, "h_kappa": 2.0, "h_xi": 0.5, "h_rho": -0.7}.items():
         st.session_state.setdefault(k_, v_)
@@ -492,22 +614,19 @@ with st.sidebar:
         else:
             st.session_state.setdefault("h_v0vol", float(round(sigma * 100, 1)))
             st.session_state.setdefault("h_thetavol", float(round(sigma * 100, 1)))
-            h_v0 = (st.slider("현재 변동성 √v₀ (%)", min_value=1.0, max_value=200.0, step=0.1, key="h_v0vol") / 100) ** 2
-            h_theta = (st.slider("장기 평균 변동성 √θ (%)", min_value=1.0, max_value=200.0, step=0.1, key="h_thetavol") / 100) ** 2
-        h_kappa = st.slider("평균회귀 속도 κ", min_value=0.1, max_value=10.0, step=0.1, key="h_kappa",
+            h_v0 = (sidebar_number("현재 변동성 √v₀ (%)", "h_v0vol", 20.0, min_value=1.0, max_value=200.0, step=0.1) / 100) ** 2
+            h_theta = (sidebar_number("장기 평균 변동성 √θ (%)", "h_thetavol", 20.0, min_value=1.0, max_value=200.0, step=0.1) / 100) ** 2
+        h_kappa = sidebar_number("평균회귀 속도 κ", "h_kappa", 2.0, min_value=0.1, max_value=10.0, step=0.1,
                             help="변동성이 장기 평균으로 돌아가는 속도")
-        h_xi = st.slider("변동성의 변동성 ξ", min_value=0.01, max_value=3.0, step=0.01, key="h_xi",
+        h_xi = sidebar_number("변동성의 변동성 ξ", "h_xi", 0.5, min_value=0.01, max_value=3.0, step=0.01,
                          help="0에 가까우면 블랙-숄즈와 같아집니다")
-        h_rho = st.slider("주가·변동성 상관계수 ρ", min_value=-0.99, max_value=0.99, step=0.01, key="h_rho",
+        h_rho = sidebar_number("주가·변동성 상관계수 ρ", "h_rho", -0.7, min_value=-0.99, max_value=0.99, step=0.01,
                           help="음수면 주가가 떨어질 때 변동성이 커집니다 (주식시장에서 흔한 현상)")
 
     st.header("계산 설정")
-    steps = st.slider("이항모형 단계 수 N", min_value=1, max_value=1000, value=200)
-    n_paths = st.select_slider(
-        "몬테카를로 경로 수",
-        options=[1_000, 5_000, 10_000, 50_000, 100_000, 500_000],
-        value=50_000,
-    )
+    steps = sidebar_number("이항모형 단계 수 N", "binomial_steps", 200, min_value=1, max_value=1000, step=1)
+    n_paths = sidebar_number("몬테카를로 경로 수", "mc_n_paths", 50_000,
+                             min_value=1_000, max_value=500_000, step=1_000)
     antithetic = st.checkbox("대조변수 기법 사용 (Z와 −Z를 짝지어 뽑기)", value=True)
     seed = int(st.number_input("난수 시드", min_value=0, max_value=9999, value=42, step=1))
 
@@ -554,20 +673,37 @@ if stock:
             when = (f"{stock['price_time']:%Y-%m-%d %H:%M} 체결" if stock.get("price_time")
                     else f"{stock['asof']:%Y-%m-%d} 종가")
             m1.caption(f"{when} · {stock['price_source']}")
-        if stock.get("q") is not None:
-            m2.metric("배당수익률 q", f"{stock['q'] * 100:.2f}%")
+        q_manual = st.session_state.get("q_pct_manual", False)
+        r_manual = st.session_state.get("r_pct_manual", False)
+        m2.metric("배당수익률 q", f"{q * 100:.2f}%")
+        if q_manual:
+            m2.caption("직접 입력")
+        elif stock.get("q") is None:
+            m2.caption("기본값 · 사이드바에서 조정")
+        else:
             m2.caption(stock.get("q_source") if is_crypto(stock["market"]) else "최근 1년 주당배당금 합계 ÷ 현재가")
+
+        m3.metric("모형 금리 r" if is_crypto(stock["market"]) else "무위험이자율 r", f"{r * 100:.2f}%")
+        if r_manual:
+            m3.caption("직접 입력")
+        elif (st.session_state.get("chain_applied") or {}).get("kind") == "CRYPTO":
+            m3.caption("옵션 체인의 선도·지수가격으로 계산")
+        elif stock.get("r") is None:
+            m3.caption("기본값 · 사이드바에서 조정")
         else:
-            m2.metric("배당수익률 q", "직접 입력")
-        if stock.get("r") is not None:
-            m3.metric("무위험이자율 r", f"{stock['r']:.2f}%")
-            m3.caption(f"{stock.get('r_source', '')} · {stock['r_date'][:4]}-{stock['r_date'][4:6]}-{stock['r_date'][6:]}")
-        else:
-            m3.metric("무위험이자율 r", "직접 입력")
-        m4.metric("변동성 σ (추정)", f"{stock['sigma'] * 100:.1f}%")
+            date = stock["r_date"]
+            m3.caption(f"{stock.get('r_source', '')} · {date[:4]}-{date[4:6]}-{date[6:]}")
+        m4.metric("변동성 σ (추정)", f"{sigma * 100:.1f}%")
         m4.caption(f"과거 1년 일별 수익률로 추정 · {stock.get('history_source', '')}")
-        for w in stock.get("warnings", []):
-            st.warning(w)
+        for warning in stock.get("warnings", []):
+            if warning.startswith(("지수 배당수익률", "배당 정보를 못")):
+                if not q_manual:
+                    st.warning("배당수익률을 자동으로 채우지 못했습니다. 사이드바에서 조정할 수 있습니다.")
+            elif warning.startswith("무위험이자율을 못"):
+                if not r_manual:
+                    st.warning("금리를 자동으로 불러오지 못했습니다. 사이드바에서 조정할 수 있습니다.")
+            else:
+                st.warning(warning)
         if stock.get("diag"):
             with st.expander("데이터 출처·오류 자세히"):
                 for d_ in stock["diag"]:
@@ -1753,20 +1889,54 @@ with tab6:
         (chv.get("kind") == "CRYPTO" and is_crypto(stock["market"])) or
         (chv.get("kind") == "US" and is_us(stock["market"])) or
         (chv.get("kind") == "KRX" and not is_us(stock["market"]) and not is_crypto(stock["market"]))))
+    with st.expander("저장해 둔 옵션 호가 CSV 사용"):
+        upload = st.file_uploader("옵션 호가 스냅샷", type=["csv"], key="iv_snapshot")
+        st.caption("필수 열 · " + ", ".join(SNAPSHOT_COLUMNS) + " · 날짜는 YYYY-MM-DD")
+        fetched = st.session_state.get("us_multi") or {}
+        if chain_here and chv["kind"] == "US" and fetched.get("code") == stock["code"] and fetched.get("data"):
+            export = pd.concat([
+                frame[["K", "권리", "매수호가", "매도호가"]].assign(
+                    symbol=stock["code"], as_of=chv["day"].isoformat(), spot=chv["S0"], expiry=expiry)
+                for expiry, frame in fetched["data"] if not frame.empty
+            ], ignore_index=True) if any(not frame.empty for _, frame in fetched["data"]) else pd.DataFrame()
+            if not export.empty:
+                export = export.rename(columns={"K": "strike", "권리": "right", "매수호가": "bid", "매도호가": "ask"})
+                export = export.dropna(subset=["bid", "ask"])
+                st.download_button("조회한 호가 CSV 저장", export[list(SNAPSHOT_COLUMNS)].to_csv(index=False),
+                                   f"{stock['code']}-option-quotes.csv", "text/csv")
     src_opts = ["헤스톤 모형"] + (["시장 (불러온 옵션 체인)"] if chain_here else [])
     surf_src = st.radio("곡면 데이터", options=src_opts, horizontal=True, key="surf_src")
-    if not chain_here:
-        st.caption("시장 곡면을 보려면 ⑤ 탭에서 옵션 시세를 먼저 불러오세요. 지금은 헤스톤 모형 곡면만 볼 수 있습니다.")
+    if not chain_here and upload is None:
+        st.caption("미국 종목의 옵션 호가를 조회하거나 저장된 CSV를 올리면 시장 IV 점을 볼 수 있습니다.")
+
+    if stock and is_us(stock["market"]):
+        def refresh_surface_quotes():
+            if not (st.session_state.get("chain") or {}).get("expiries"):
+                load_krx_chain()
+            if (st.session_state.get("chain") or {}).get("expiries"):
+                load_us_multi()
+
+        st.button("Yahoo 옵션 호가를 분홍색 점으로 표시", on_click=refresh_surface_quotes)
+        if chv and chv.get("error"):
+            st.warning(f"옵션 만기 조회 실패 · {chv['error']}")
+        um = st.session_state.get("us_multi") or {}
+        if um.get("code") == stock["code"] and um.get("errors"):
+            st.warning("일부 만기 호가 조회 실패 · " + " / ".join(um["errors"][:3]))
+    observations = market_surface_points(chv, stock, r, q) if chain_here else []
+    observation_label = "Yahoo 시장 IV (중간호가)"
+    if upload is not None:
+        try:
+            observations, snapshot_label = snapshot_iv_points(upload, r, q)
+            observation_label = "CSV 시장 IV (중간호가)"
+            st.caption(f"CSV 스냅샷 · {snapshot_label}")
+            if not observations:
+                st.info("CSV에서 계산할 수 있는 양방향 호가가 없습니다.")
+        except (ValueError, TypeError, AttributeError) as error:
+            st.warning(f"호가 CSV 확인 필요 · {error}")
 
     pts = []
     if surf_src.startswith("시장"):
-        if chv["kind"] == "US":
-            um = st.session_state.get("us_multi")
-            st.button("만기 여러 개 불러오기 (최대 8개, Yahoo Finance)", on_click=load_us_multi,
-                      help="만기마다 한 번씩 요청하므로 Yahoo 요청 제한을 피하려고 버튼을 눌렀을 때만 받습니다.")
-            if um and um.get("errors"):
-                st.warning("일부 만기를 못 받았습니다: " + " / ".join(um["errors"][:3]))
-        pts = market_surface_points(chv, stock, r, q)
+        pts = observations
         if not pts:
             st.info("곡면을 만들 만큼 내재변동성을 구한 만기가 없습니다." +
                     (" 위 버튼으로 만기 여러 개를 불러오세요." if chv["kind"] == "US" else ""))
@@ -1786,11 +1956,11 @@ with tab6:
         fig = go.Figure(go.Surface(x=mny, y=days_l, z=Zs * 100, colorscale="RdYlBu_r", opacity=0.9,
                                    colorbar=dict(title="IV (%)", len=0.7),
                                    hovertemplate="K/S=%{x:.3f}<br>만기 %{y:.0f}일<br>IV=%{z:.2f}%<extra></extra>"))
-        if surf_src.startswith("시장"):
-            fig.add_trace(go.Scatter3d(x=np.concatenate([p_["m"] for p_ in pts]),
-                                       y=np.concatenate([[p_["days"]] * len(p_["m"]) for p_ in pts]),
-                                       z=np.concatenate([p_["iv"] for p_ in pts]) * 100, mode="markers",
-                                       marker=dict(size=3, color="#111827"), name="시장 데이터 점",
+        if observations:
+            fig.add_trace(go.Scatter3d(x=np.concatenate([p_["m"] for p_ in observations]),
+                                       y=np.concatenate([[p_["days"]] * len(p_["m"]) for p_ in observations]),
+                                       z=np.concatenate([p_["iv"] for p_ in observations]) * 100, mode="markers",
+                                       marker=dict(size=4, color="#f472d0"), name=observation_label,
                                        hovertemplate="K/S=%{x:.3f}<br>%{y:.1f}일<br>IV=%{z:.2f}%<extra></extra>"))
         fig.update_layout(height=560, margin=dict(l=0, r=0, t=10, b=0), showlegend=False,
                           scene=dict(xaxis_title="머니니스 K/S", yaxis_title="만기까지 일수", zaxis_title="내재변동성 (%)",
@@ -1798,9 +1968,11 @@ with tab6:
         st.plotly_chart(fig)
         st.caption("블랙-숄즈가 맞다면 이 곡면은 σ 높이의 **평평한 판**이어야 합니다. 실제로는 행사가격 방향으로 기울고(스큐) "
                    "휘며(스마일), 만기 방향으로도 높이가 달라집니다(기간구조). "
-                   + ("시장 곡면은 만기별 점들을 행사가격 방향으로만 이은 것이라, 데이터가 없는 구간은 비어 있습니다."
+                   + ("시장 곡면은 만기별 점을 보간하며, 데이터가 없는 구간은 비워 둡니다."
                       if surf_src.startswith("시장") else "헤스톤 곡면은 사이드바의 헤스톤 파라미터로 계산합니다."))
 
+        if observations:
+            st.caption("분홍색 점은 양방향 호가의 중간값에서 역산했습니다. 미국 개별주식 옵션에는 유럽형 공식으로 계산한 근사 IV를 표시합니다.")
         st.subheader("스큐 한눈에 보기")
         sk1, sk2 = st.columns(2)
         palette = ["#1e3a8a", "#2563eb", "#0891b2", "#16a34a", "#ca8a04", "#ea580c", "#dc2626", "#9333ea"]

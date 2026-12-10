@@ -40,6 +40,8 @@ def _d1_d2(S, K, T, r, sigma, q=0.0):
 
 def bs_price(S, K, T, r, sigma, q=0.0, option="call"):
     """블랙-숄즈 유럽형 옵션 가격"""
+    if sigma == 0:
+        return np.exp(-r * T) * payoff(S * np.exp((r - q) * T), K, option)
     d1, d2 = _d1_d2(S, K, T, r, sigma, q)
     if option == "call":
         return S * np.exp(-q * T) * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2)

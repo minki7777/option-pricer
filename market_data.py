@@ -50,8 +50,71 @@ def is_index(market: str) -> bool:
 
 # 미국: 개별 종목은 'US', S&P 500 지수는 'US_INDEX'
 US_INDEX_CODE, US_INDEX_NAME = "^SPX", "S&P 500"
-US_INDEX_ALIASES = {"S&P500", "SP500", "SPX", "S&P", "에스앤피500", "에스엔피500", "S&P500지수"}
-US_TICKER_RE = re.compile(r"^[A-Z][A-Z.\-]{0,5}$")
+# 미국 주가지수 (지수 옵션은 유럽형·현금결제). 검색어 → (Yahoo 코드, 이름)
+US_INDICES = {
+    "^SPX": ("S&P 500", {"S&P500", "SP500", "SPX", "S&P", "에스앤피500", "에스엔피500", "에스앤피"}),
+    "^NDX": ("나스닥100", {"NASDAQ100", "NASDAQ", "NDX", "나스닥100", "나스닥", "나스닥지수"}),
+    "^RUT": ("러셀2000", {"RUSSELL2000", "RUSSELL", "RUT", "러셀2000", "러셀"}),
+}
+US_INDEX_ALIASES = set().union(*[a for _, a in US_INDICES.values()])
+US_TICKER_RE = re.compile(r"^[A-Z]{1,5}([.\-][A-Z])?$")
+
+# 회사 이름으로도 찾을 수 있게: 자주 찾는 미국 종목 (영문·한글 이름 → 티커)
+US_POPULAR = {
+    "TSLA": ("테슬라", ["TESLA", "테슬라"]), "AAPL": ("애플", ["APPLE", "애플"]),
+    "MSFT": ("마이크로소프트", ["MICROSOFT", "마이크로소프트", "마소"]), "NVDA": ("엔비디아", ["NVIDIA", "엔비디아"]),
+    "AMZN": ("아마존", ["AMAZON", "아마존"]), "GOOGL": ("알파벳(구글)", ["GOOGLE", "ALPHABET", "구글", "알파벳"]),
+    "META": ("메타", ["META", "FACEBOOK", "메타", "페이스북"]), "NFLX": ("넷플릭스", ["NETFLIX", "넷플릭스"]),
+    "AMD": ("AMD", ["AMD", "에이엠디"]), "INTC": ("인텔", ["INTEL", "인텔"]), "AVGO": ("브로드컴", ["BROADCOM", "브로드컴"]),
+    "TSM": ("TSMC", ["TSMC", "대만반도체"]), "QCOM": ("퀄컴", ["QUALCOMM", "퀄컴"]), "MU": ("마이크론", ["MICRON", "마이크론"]),
+    "PLTR": ("팔란티어", ["PALANTIR", "팔란티어"]), "ORCL": ("오라클", ["ORACLE", "오라클"]),
+    "ADBE": ("어도비", ["ADOBE", "어도비"]), "CRM": ("세일즈포스", ["SALESFORCE", "세일즈포스"]),
+    "IBIT": ("아이셰어즈 비트코인 ETF", ["IBIT", "비트코인ETF", "블랙록비트코인"]),
+    "MSTR": ("스트래티지", ["MICROSTRATEGY", "STRATEGY", "마이크로스트래티지", "스트래티지"]),
+    "COIN": ("코인베이스", ["COINBASE", "코인베이스"]), "IONQ": ("아이온큐", ["IONQ", "아이온큐"]),
+    "KO": ("코카콜라", ["COCACOLA", "COKE", "코카콜라"]), "DIS": ("디즈니", ["DISNEY", "디즈니"]),
+    "NKE": ("나이키", ["NIKE", "나이키"]), "SBUX": ("스타벅스", ["STARBUCKS", "스타벅스"]),
+    "MCD": ("맥도날드", ["MCDONALDS", "맥도날드"]), "WMT": ("월마트", ["WALMART", "월마트"]),
+    "COST": ("코스트코", ["COSTCO", "코스트코"]), "BA": ("보잉", ["BOEING", "보잉"]),
+    "JPM": ("JP모건", ["JPMORGAN", "JP모건", "제이피모건"]), "BRK.B": ("버크셔 해서웨이 B", ["BERKSHIRE", "버크셔", "버크셔해서웨이"]),
+    "V": ("비자", ["VISA", "비자"]), "MA": ("마스터카드", ["MASTERCARD", "마스터카드"]),
+    "CPNG": ("쿠팡", ["COUPANG", "쿠팡"]), "SPY": ("SPDR S&P 500 ETF", ["SPY"]), "QQQ": ("인베스코 QQQ", ["QQQ", "나스닥100"]),
+}
+
+
+def us_name_matches(q: str) -> pd.DataFrame:
+    """정규화된 검색어 q 가 유명 미국 종목 이름(영문·한글)과 같거나 앞부분이 같으면 그 종목들"""
+    rows = []
+    for tic, (kname, aliases) in US_POPULAR.items():
+        al = [normalize(x) for x in aliases]
+        if q in al or (len(q) >= 2 and any(x.startswith(q) for x in al)):
+            rows.append((tic, f"{kname} ({tic})", "US", q in al))
+    rows.sort(key=lambda x: not x[3])
+    return pd.DataFrame([r[:3] for r in rows], columns=["Code", "Name", "Market"])
+
+
+def parse_naver_us_search(payload) -> list:
+    """네이버 자동완성 응답에서 미국 종목 (티커, 이름) 목록"""
+    out = []
+    for d in _walk_dicts(payload):
+        rc = d.get("reutersCode")
+        nation = str(d.get("nationCode", "")).upper()
+        if not rc or nation not in ("USA", "US"):
+            continue
+        tic = str(d.get("code") or d.get("symbolCode") or d.get("symbol") or rc.split(".")[0]).upper()
+        nm = d.get("name") or d.get("stockName") or tic
+        if (tic, nm) not in out:
+            out.append((tic, nm))
+    return out
+
+
+def search_us_online(query: str) -> pd.DataFrame:
+    """네이버 자동완성으로 미국 종목 이름 검색 (예: '테슬라', 'tesla' → TSLA)"""
+    import requests
+    resp = requests.get(NAVER_AUTOCOMPLETE, params={"query": query, "target": "stock"}, headers=_UA, timeout=5)
+    resp.raise_for_status()
+    return pd.DataFrame([(t, f"{n} ({t})", "US") for t, n in parse_naver_us_search(resp.json())][:10],
+                        columns=["Code", "Name", "Market"])
 
 
 def is_us(market: str) -> bool:
@@ -97,17 +160,22 @@ def find_in_listing(query: str, listing: pd.DataFrame) -> pd.DataFrame:
         return crypto
     if q in INDEX_ALIASES or q.replace("지수", "") in INDEX_ALIASES:
         return listing[listing["Code"] == INDEX_CODE]
-    if q in US_INDEX_ALIASES or q.replace("지수", "") in US_INDEX_ALIASES:
-        return pd.DataFrame([(US_INDEX_CODE, US_INDEX_NAME, "US_INDEX")], columns=["Code", "Name", "Market"])
+    qi = q.replace("지수", "")
+    for code_, (name_, aliases_) in US_INDICES.items():
+        if q in aliases_ or qi in aliases_:
+            idx_row = pd.DataFrame([(code_, f"{name_} 지수", "US_INDEX")], columns=["Code", "Name", "Market"])
+            return pd.concat([idx_row, us_name_matches(q)], ignore_index=True)   # 예: 나스닥100 → 지수, QQQ ETF
     codes = listing["Code"].astype(str).str.zfill(6)
     names = listing["Name"].astype(str).map(normalize)
     hit = listing[(codes == q.zfill(6)) | names.str.contains(re.escape(q), regex=True)].copy()
     hit["_exact"] = names.loc[hit.index] == q
     hit["_len"] = hit["Name"].astype(str).str.len()
     hit = hit.sort_values(["_exact", "_len"], ascending=[False, True]).drop(columns=["_exact", "_len"])
-    # 영문 티커처럼 생긴 검색어면 미국 종목 후보도 함께 (한국 종목에 정확히 같은 이름이 없으면 맨 앞)
-    if US_TICKER_RE.match(q):
-        us = pd.DataFrame([(q, q, "US")], columns=["Code", "Name", "Market"])
+    # 미국: 회사 이름(영문·한글)으로 찾은 종목을 먼저, 티커처럼 생긴 검색어는 그 티커도 후보로
+    us = us_name_matches(q)
+    if US_TICKER_RE.match(q) and q not in set(us["Code"]):
+        us = pd.concat([us, pd.DataFrame([(q, q, "US")], columns=["Code", "Name", "Market"])], ignore_index=True)
+    if len(us):
         exact_kr = (hit["Name"].astype(str).map(normalize) == q).any()
         hit = pd.concat([hit, us] if exact_kr else [us, hit], ignore_index=True)
     return hit
@@ -192,6 +260,8 @@ def fetch_listing() -> tuple[pd.DataFrame, str]:
         if {"Code", "Name"} <= set(df.columns) and len(df) > 100:
             if "Market" not in df.columns:
                 df["Market"] = "KOSPI"
+            if "Marcap" in df.columns:          # 자동완성에서 큰 종목이 먼저 보이도록 시가총액 순
+                df = df.sort_values("Marcap", ascending=False, na_position="last")
             return with_index(df[["Code", "Name", "Market"]].astype(str)), "KRX 전체 종목 + 코스피200 지수"
     except Exception:
         pass
@@ -207,7 +277,7 @@ def fetch_prices(code: str, market: str, days: int = 400) -> tuple[pd.Series, st
     start = (dt.date.today() - dt.timedelta(days=days)).isoformat()
     errors = []
     if is_us(market):
-        fdr_code, yahoo = None, code
+        fdr_code, yahoo = None, yahoo_us(code)
     elif is_index(market):
         fdr_code, yahoo = "KS200", "^KS200"
     else:
@@ -236,7 +306,7 @@ def fetch_prices(code: str, market: str, days: int = 400) -> tuple[pd.Series, st
 
 def fetch_dividends(code: str, market: str) -> pd.Series:
     import yfinance as yf
-    return yf.Ticker(code if is_us(market) else _yahoo_symbol(code, market)).dividends
+    return yf.Ticker(yahoo_us(code) if is_us(market) else _yahoo_symbol(code, market)).dividends
 
 
 def fetch_us_risk_free() -> tuple[float, str]:
@@ -248,11 +318,88 @@ def fetch_us_risk_free() -> tuple[float, str]:
     return float(h.iloc[-1]), f"{pd.Timestamp(h.index[-1]):%Y%m%d}"
 
 
-def fetch_us_name(code: str) -> str:
+NAVER_AUTOCOMPLETE = "https://m.stock.naver.com/front-api/search/autoComplete"
+NAVER_WORLD_BASIC = "https://api.stock.naver.com/stock/{rc}/basic"
+NAVER_WORLD_POLL = "https://polling.finance.naver.com/api/realtime/worldstock/stock/{rc}"
+_UA = {"User-Agent": "Mozilla/5.0"}
+
+
+def _walk_dicts(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for v in obj.values():
+            yield from _walk_dicts(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk_dicts(v)
+
+
+def find_reuters_code(payload, ticker: str):
+    """네이버 자동완성 응답에서 미국 티커의 reutersCode(예: AAPL.O)와 한글 이름을 찾는다"""
+    t = ticker.upper()
+    for d in _walk_dicts(payload):
+        rc = d.get("reutersCode")
+        if not rc:
+            continue
+        sym = str(d.get("code") or d.get("symbolCode") or d.get("symbol") or rc.split(".")[0]).upper()
+        if sym == t and str(d.get("nationCode", "USA")).upper() in ("USA", "US", ""):
+            return rc, d.get("name") or d.get("stockName")
+    return None, None
+
+
+def naver_reuters_code(ticker: str):
+    import requests
+    resp = requests.get(NAVER_AUTOCOMPLETE, params={"query": ticker, "target": "stock"}, headers=_UA, timeout=5)
+    resp.raise_for_status()
+    return find_reuters_code(resp.json(), ticker)
+
+
+def fetch_us_quote_naver(ticker: str) -> dict:
+    """네이버 증권 해외주식 실시간 시세 (로그인·인증키 없음)"""
+    import requests
+    errors = []
     try:
-        import yfinance as yf
-        info = yf.Ticker(code).info
-        return info.get("shortName") or info.get("longName") or code
+        rc, kname = naver_reuters_code(ticker)
+    except Exception as e:  # noqa: BLE001
+        rc, kname = None, None
+        errors.append(f"자동완성: {e}")
+    candidates = [rc] if rc else [f"{ticker}.O", ticker, f"{ticker}.N", f"{ticker}.K"]
+    for c in candidates:
+        for url in (NAVER_WORLD_BASIC, NAVER_WORLD_POLL):
+            try:
+                resp = requests.get(url.format(rc=c), headers=_UA, timeout=5)
+                resp.raise_for_status()
+                q = parse_naver_quote(resp.json())
+                q["source"] = "네이버 증권 해외주식 (실시간)"
+                q["name"] = kname
+                return q
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{c}: {e}")
+    raise RuntimeError("네이버: " + " / ".join(errors[-3:]))
+
+
+def yahoo_us(code: str) -> str:
+    """Yahoo 표기: BRK.B → BRK-B (지수 ^SPX 는 그대로)"""
+    return code if code.startswith("^") else code.replace(".", "-")
+
+
+def fetch_us_quote_yahoo(ticker: str) -> dict:
+    import yfinance as yf
+    fi = yf.Ticker(yahoo_us(ticker)).fast_info
+    price = float(fi["last_price"])
+    try:
+        prev = fi["previous_close"]
+    except Exception:  # noqa: BLE001
+        prev = None
+    chg = (price / float(prev) - 1) * 100 if prev else None
+    return {"price": price, "status": "", "time": None, "change_pct": chg, "source": "Yahoo Finance (약 15분 지연)"}
+
+
+def fetch_us_name(code: str) -> str:
+    """이름은 네이버 자동완성으로 찾는다 (Yahoo .info 는 요청 제한에 가장 잘 걸려서 쓰지 않음)"""
+    try:
+        _, name = naver_reuters_code(code)
+        return f"{name} ({code})" if name else code
     except Exception:  # noqa: BLE001
         return code
 
@@ -275,17 +422,23 @@ def load_stock(code: str, name: str, market: str, ecos_key: str | None = None) -
     out = {"code": code, "name": name, "market": market, "warnings": []}
     if is_crypto(market):
         return _load_crypto(out)
-    if str(market).upper() == "US" and name == code:
-        out["name"] = fetch_us_name(code)
 
-    # 과거 1년 일별 종가: 변동성 추정과 차트에만 사용
-    close, src = fetch_prices(code, market)          # 없으면 σ를 못 구하므로 예외 그대로
+    # 과거 1년 일별 종가: 변동성 추정과 차트에만 사용. 실패해도 현재가는 반영한다
+    out["diag"] = []
+    try:
+        close, src = fetch_prices(code, market)
+        out["diag"].append(f"과거 가격: {src} 성공 ({len(close)}일)")
+    except Exception as e:  # noqa: BLE001
+        close, src = pd.Series(dtype=float), "없음"
+        out["diag"].append(f"과거 가격 실패: {e}")
+        out["warnings"].append("과거 가격을 받지 못해 변동성 σ를 추정하지 못했습니다. σ는 직접 입력하세요. "
+                               "(아래 '데이터 출처·오류 자세히' 참고)")
     out["close"] = close
     out["history_source"] = src
-    out["sigma"] = compute_hist_vol(close, TRADING_DAYS)
-    out["vol_table"] = compute_vol_table(close)
+    out["sigma"] = compute_hist_vol(close, TRADING_DAYS) if len(close) else float("nan")
+    out["vol_table"] = compute_vol_table(close) if len(close) else pd.DataFrame(columns=["추정 기간", "연 변동성 σ"])
 
-    # 현재 주가: 네이버 금융 실시간 시세
+    # 현재 가격: 한국은 네이버 실시간, 미국은 네이버 해외주식 → Yahoo 순서
     try:
         quote = fetch_live_quote(code, market)
         out["price"] = quote["price"]
@@ -293,13 +446,19 @@ def load_stock(code: str, name: str, market: str, ecos_key: str | None = None) -
         out["asof"] = quote["time"].date() if quote.get("time") else dt.date.today()
         out["price_source"] = quote["source"]
         out["market_status"] = quote.get("status", "")
+        out["diag"].append(f"현재가: {quote['source']} 성공")
+        if str(market).upper() == "US" and quote.get("name") and out["name"] == code:
+            out["name"] = f"{quote['name']} ({code})"
     except Exception as e:  # noqa: BLE001
+        out["diag"].append(f"현재가 실패: {e}")
+        if not len(close):
+            raise RuntimeError(f"현재가와 과거 가격을 모두 받지 못했습니다. {' / '.join(out['diag'])}")
         out["price"] = float(close.iloc[-1])
         out["price_time"] = None
         out["asof"] = pd.Timestamp(close.index[-1]).date()
         out["price_source"] = f"{src} 마지막 종가"
         out["market_status"] = ""
-        out["warnings"].append(f"네이버 실시간 시세를 못 받아 마지막 종가를 썼습니다 ({e}).")
+        out["warnings"].append("실시간 현재가를 받지 못해 마지막 종가를 썼습니다. (아래 '데이터 출처·오류 자세히' 참고)")
 
     if is_any_index(market):
         out["q"] = None
@@ -344,6 +503,8 @@ def parse_naver_quote(payload: dict) -> dict:
                          "localTradedAt": "2026-12-07T11:05:12+09:00", "fluctuationsRatio": "0.85", ...}]}
     """
     datas = payload.get("datas") or []
+    if not datas and payload.get("closePrice") is not None:      # 해외주식 basic: 납작한 형식
+        datas = [payload]
     if not datas:
         # 예전 형식: {"result": {"areas": [{"datas": [{"nv": 102345, "ms": "OPEN", "cr": 0.85}]}]}} (지수는 ×100)
         try:
@@ -375,17 +536,18 @@ def fetch_live_quote(code: str, market: str = "") -> dict:
     실패하면 예외를 그대로 올려서, 화면에서 마지막 값을 유지하도록 한다.
     """
     if is_crypto(market):
-        return fetch_crypto_quote(code)
-    if is_us(market):
-        import yfinance as yf
-        fi = yf.Ticker(code).fast_info
-        price = float(fi["last_price"])
-        try:
-            prev = fi["previous_close"]
-        except Exception:  # noqa: BLE001
-            prev = None
-        chg = (price / float(prev) - 1) * 100 if prev else None
-        return {"price": price, "status": "", "time": None, "change_pct": chg, "source": "Yahoo Finance (약 15분 지연)"}
+        return {"price": fetch_crypto_index(code), "status": "", "time": dt.datetime.now(), "change_pct": None,
+                "source": "Deribit 지수 (24시간)"}
+    if str(market).upper() == "US":
+        errs = []
+        for fn in (fetch_us_quote_naver, fetch_us_quote_yahoo):
+            try:
+                return fn(code)
+            except Exception as e:  # noqa: BLE001
+                errs.append(str(e)[:200])
+        raise RuntimeError(" | ".join(errs))
+    if is_us(market):                     # S&P 500 지수
+        return fetch_us_quote_yahoo(code)
     import requests
     urls = ([NAVER_REALTIME_INDEX, NAVER_REALTIME_INDEX_OLD] if is_index(market) else [NAVER_REALTIME])
     errors = []
@@ -540,7 +702,7 @@ def close_on(close: pd.Series, day: dt.date) -> tuple[float, dt.date]:
 # ---------------------------------------------------------------
 def fetch_us_expiries(code: str) -> list[str]:
     import yfinance as yf
-    exps = list(yf.Ticker(code).options)
+    exps = list(yf.Ticker(yahoo_us(code)).options)
     if not exps:
         raise RuntimeError(f"{code}: 상장된 옵션이 없거나 Yahoo Finance에서 받지 못했습니다")
     return exps
@@ -581,25 +743,24 @@ def normalize_us_chain(calls: pd.DataFrame, puts: pd.DataFrame, expiry: str) -> 
 
 def fetch_us_chain(code: str, expiry: str) -> pd.DataFrame:
     import yfinance as yf
-    ch = yf.Ticker(code).option_chain(expiry)
+    ch = yf.Ticker(yahoo_us(code)).option_chain(expiry)
     return normalize_us_chain(ch.calls, ch.puts, expiry)
 
 
 
 # ---------------------------------------------------------------
 # 코인 옵션: Deribit 공개 API (인증키 없음, 실시간)
-#   코인 프리미엄은 현물 지수로 USD 환산하며, 만기 선도가격은 IV 계산에 사용한다.
+#   옵션 가격은 코인 단위(예: 0.0235 BTC) → 달러 가격 = 코인 가격 × 그 만기의 기초자산(선물) 가격
+#   Deribit 은 만기별 선물가격을 기초자산으로, 금리 0으로 내재변동성을 계산한다 (블랙-76 방식)
 # ---------------------------------------------------------------
 DERIBIT_URL = "https://www.deribit.com/api/v2/public/{method}"
-DERIBIT_NAME_RE = re.compile(r"^(?P<cur>[A-Z]+)-(?P<d>\d{1,2})(?P<mon>[A-Z]{3})(?P<y>\d{2})-(?P<k>\d+(?:[.d]\d+)?)-(?P<cp>[CP])$")
+DERIBIT_NAME_RE = re.compile(r"^(?P<cur>[A-Z]+)-(?P<d>\d{1,2})(?P<mon>[A-Z]{3})(?P<y>\d{2})-(?P<k>[\d.d]+)-(?P<cp>[CP])$")
 _MONTHS = {m: i for i, m in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1)}
 
 
 def _deribit(method: str, **params):
     import requests
     resp = requests.get(DERIBIT_URL.format(method=method), params=params, timeout=15)
-    if resp.status_code == 403:
-        raise RuntimeError("Deribit이 이 서버의 요청을 거절했습니다 (HTTP 403).")
     resp.raise_for_status()
     j = resp.json()
     if "error" in j:
@@ -612,21 +773,14 @@ def parse_deribit_name(name: str):
     mt = DERIBIT_NAME_RE.match(str(name))
     if not mt or mt["mon"] not in _MONTHS:
         return None
-    try:
-        expiry = dt.datetime(2000 + int(mt["y"]), _MONTHS[mt["mon"]], int(mt["d"]), 8, 0, tzinfo=dt.timezone.utc)
-    except ValueError:
-        return None
-    strike = float(mt["k"].replace("d", "."))
-    if not math.isfinite(strike) or strike <= 0:
-        return None          # 소수 행사가격은 'd'로 표기 (예: 0d5)
+    expiry = dt.datetime(2000 + int(mt["y"]), _MONTHS[mt["mon"]], int(mt["d"]), 8, 0, tzinfo=dt.timezone.utc)
+    strike = float(mt["k"].replace("d", "."))          # 소수 행사가격은 'd'로 표기 (예: 0d5)
     return mt["cur"], expiry, strike, ("call" if mt["cp"] == "C" else "put")
 
 
-def parse_deribit_options(rows: list, index_price: float, now: dt.datetime | None = None) -> pd.DataFrame:
+def parse_deribit_options(rows: list, now: dt.datetime | None = None) -> pd.DataFrame:
     """get_book_summary_by_currency(kind=option) 결과 → 공통 옵션 표 (가격은 달러로 환산)"""
     now = now or dt.datetime.now(dt.timezone.utc)
-    if not math.isfinite(index_price) or index_price <= 0:
-        raise ValueError("Deribit 지수가격이 유효하지 않습니다.")
     out = []
     for r in rows:
         p = parse_deribit_name(r.get("instrument_name", ""))
@@ -644,60 +798,26 @@ def parse_deribit_options(rows: list, index_price: float, now: dt.datetime | Non
             "종목명": r["instrument_name"], "권리": right,
             "만기월": f"{expiry:%Y-%m-%d}", "만기일": expiry.date(), "만기시각": expiry,
             "K": k, "기초자산(선물)": F,
-            "종가": coin_px * index_price, "마크가격 (USD)": mark * index_price,
+            "종가": coin_px * F if (coin_px == coin_px and F == F) else float("nan"),
             "가격 기준": "중간호가" if has_q else "마크가격",
             "코인 단위 가격": coin_px,
-            "매수호가": bid * index_price,
-            "매도호가": ask * index_price,
+            "매수호가": bid * F if bid == bid else float("nan"),
+            "매도호가": ask * F if ask == ask else float("nan"),
             "거래량": _f(r.get("volume")) if r.get("volume") is not None else 0.0,
             "미결제": _f(r.get("open_interest")),
             "제공 내재변동성": iv / 100 if iv == iv else iv,
         })
     cols = ["종목명", "권리", "만기월", "만기일", "만기시각", "K", "기초자산(선물)", "종가", "가격 기준", "코인 단위 가격",
-            "매수호가", "매도호가", "거래량", "미결제", "제공 내재변동성", "마크가격 (USD)"]
+            "매수호가", "매도호가", "거래량", "미결제", "제공 내재변동성"]
     return pd.DataFrame(out, columns=cols).sort_values(["만기시각", "권리", "K"]).reset_index(drop=True)
 
 
-def fetch_deribit_chain(cur: str) -> tuple[pd.DataFrame, float, dt.datetime]:
-    rows = _deribit("get_book_summary_by_currency", currency=cur, kind="option")
-    index_price = fetch_crypto_index(cur)
-    asof = dt.datetime.now(dt.timezone.utc)
-    return parse_deribit_options(rows, index_price, asof), index_price, asof
+def fetch_deribit_chain(cur: str) -> pd.DataFrame:
+    return parse_deribit_options(_deribit("get_book_summary_by_currency", currency=cur, kind="option"))
 
 
 def fetch_crypto_index(cur: str) -> float:
-    price = float(_deribit("get_index_price", index_name=f"{cur.lower()}_usd")["index_price"])
-    if not math.isfinite(price) or price <= 0:
-        raise ValueError("Deribit 지수가격이 유효하지 않습니다.")
-    return price
-
-
-def fetch_coinbase_spot(cur: str) -> tuple[float, dt.datetime]:
-    """Coinbase Exchange의 USD 현물 마지막 체결가와 시각."""
-    import requests
-
-    if cur not in CRYPTO_NAMES:
-        raise ValueError("지원하는 코인은 BTC와 ETH입니다.")
-    response = requests.get(f"https://api.exchange.coinbase.com/products/{cur}-USD/ticker", timeout=8)
-    response.raise_for_status()
-    ticker = response.json()
-    price = float(ticker["price"])
-    when = dt.datetime.fromisoformat(ticker["time"].replace("Z", "+00:00"))
-    if not math.isfinite(price) or price <= 0 or when.tzinfo is None:
-        raise ValueError("Coinbase 현물 시세 응답이 유효하지 않습니다.")
-    return price, when.astimezone(dt.timezone(dt.timedelta(hours=9)))
-
-
-def fetch_crypto_quote(cur: str) -> dict:
-    quote = {"status": "", "change_pct": None}
-    try:
-        price = fetch_crypto_index(cur)
-    except Exception as error:
-        price, when = fetch_coinbase_spot(cur)
-        return dict(quote, price=price, time=when, source="Coinbase 현물 체결가",
-                    warning=f"Deribit 지수 조회 실패. Coinbase 현물 체결가를 사용합니다. ({error})")
-    return dict(quote, price=price, time=dt.datetime.now(dt.timezone(dt.timedelta(hours=9))),
-                source="Deribit 지수", warning=None)
+    return float(_deribit("get_index_price", index_name=f"{cur.lower()}_usd")["index_price"])
 
 
 def fetch_crypto_history(cur: str, days: int = 400) -> tuple[pd.Series, str]:
@@ -733,19 +853,160 @@ def _load_crypto(out: dict) -> dict:
     out["sigma"] = compute_hist_vol(close, 365, 365)
     out["vol_table"] = compute_vol_table(close, 365)
     try:
-        quote = fetch_crypto_quote(cur)
-        out["price"], out["price_source"], out["price_time"] = quote["price"], quote["source"], quote["time"]
-        if quote.get("warning"):
-            out["warnings"].append(quote["warning"])
-        out["asof"] = quote["time"].date()
-    except Exception:
+        out["price"] = fetch_crypto_index(cur)
+        out["price_source"] = "Deribit 지수 (실시간)"
+        out["price_time"] = dt.datetime.now()
+    except Exception as e:  # noqa: BLE001
         out["price"] = float(close.iloc[-1])
-        out["price_source"] = f"{src} 마지막 일봉"
+        out["price_source"] = f"{src} 마지막 값"
         out["price_time"] = None
-        out["asof"] = close.index[-1].date()
-        out["warnings"].append("Deribit 지수와 Coinbase 현물 시세를 받지 못해 마지막 일봉 값으로 계산합니다.")
+        out["warnings"].append(f"Deribit 지수를 못 받아 마지막 일봉 값을 썼습니다 ({e}).")
+    out["asof"] = dt.date.today()
     out["market_status"] = "24시간"
     out["q"], out["q_source"] = 0.0, "코인은 배당 없음"
     out["r"], out["r_date"] = 0.0, f"{dt.date.today():%Y%m%d}"
-    out["r_source"] = "기본 시나리오 가정 · 옵션 체인 적용 시 선도-지수 괴리 반영"
+    out["r_source"] = "Deribit 방식: 금리 0 (만기 선물가격이 금리를 반영)"
     return out
+
+
+# ---------------------------------------------------------------
+# 자동완성 검색 목록: 티커·코드·이름의 앞글자로 고를 수 있게 모든 후보를 한 목록(Label)으로 만든다
+#   한국: "005930 · 삼성전자 · KOSPI" 와 "삼성전자 · 005930 · KOSPI" 두 줄 (코드로도, 이름으로도 앞글자 검색)
+#   미국: "TSLA · 테슬라 · Tesla, Inc. · 미국" (티커로 앞글자 검색) + 유명 종목은 "테슬라 · TSLA · 미국"
+# ---------------------------------------------------------------
+NASDAQ_TRADED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt"
+US_STATIC_FILE = "us_tickers.csv"   # S&P 500·S&P 600·나스닥100·다우 구성 종목 (인터넷이 안 될 때 쓰는 기본 목록)
+US_EXTRA = {   # 지수 구성 종목이 아니지만 옵션 거래가 많은 ETF·해외기업(ADR)·성장주
+    "SPY": "SPDR S&P 500 ETF", "QQQ": "Invesco QQQ (나스닥100 ETF)", "IWM": "iShares Russell 2000 ETF",
+    "DIA": "SPDR Dow Jones ETF", "VOO": "Vanguard S&P 500 ETF", "VTI": "Vanguard Total Stock Market ETF",
+    "TLT": "iShares 20+ Year Treasury Bond ETF", "GLD": "SPDR Gold Shares", "SLV": "iShares Silver Trust",
+    "USO": "United States Oil Fund", "XLF": "Financial Select Sector SPDR", "XLE": "Energy Select Sector SPDR",
+    "XLK": "Technology Select Sector SPDR", "SMH": "VanEck Semiconductor ETF", "SOXX": "iShares Semiconductor ETF",
+    "ARKK": "ARK Innovation ETF", "TQQQ": "ProShares UltraPro QQQ", "SQQQ": "ProShares UltraPro Short QQQ",
+    "SOXL": "Direxion Daily Semiconductor Bull 3X", "EEM": "iShares MSCI Emerging Markets ETF",
+    "EWY": "iShares MSCI South Korea ETF", "HYG": "iShares High Yield Corporate Bond ETF",
+    "VXX": "iPath S&P 500 VIX Short-Term Futures ETN", "UVXY": "ProShares Ultra VIX Short-Term Futures",
+    "IBIT": "iShares Bitcoin Trust", "ETHA": "iShares Ethereum Trust", "GBTC": "Grayscale Bitcoin Trust",
+    "TSM": "Taiwan Semiconductor (TSMC)", "BABA": "Alibaba", "NIO": "NIO", "BIDU": "Baidu", "JD": "JD.com",
+    "ARM": "Arm Holdings", "ASML": "ASML Holding", "SONY": "Sony Group", "TM": "Toyota Motor",
+    "CPNG": "Coupang", "SHOP": "Shopify", "SE": "Sea Ltd", "SNOW": "Snowflake", "RIVN": "Rivian",
+    "LCID": "Lucid", "SOFI": "SoFi Technologies", "HOOD": "Robinhood", "RBLX": "Roblox", "U": "Unity Software",
+    "IONQ": "IonQ", "RKLB": "Rocket Lab", "MSTR": "Strategy (MicroStrategy)", "COIN": "Coinbase",
+    "PLTR": "Palantir Technologies", "SMCI": "Super Micro Computer", "AFRM": "Affirm", "UBER": "Uber",
+    "NU": "Nu Holdings", "MARA": "MARA Holdings", "RIOT": "Riot Platforms", "GME": "GameStop", "AMC": "AMC Entertainment",
+}
+_US_NAME_TAIL = re.compile(r"\s+(-\s+)?(Class [A-Z] )?(Common Stock|Ordinary Shares|Common Shares|American Depositary Shares).*$", re.I)
+_US_SKIP_NAME = re.compile(r"warrant|\bunits?\b|\bright(s)?\b|preferred|depositary shares? (each )?represent|\bnotes? due|% |subordinated|debenture", re.I)
+
+
+def clean_us_name(name: str, limit: int = 40) -> str:
+    """'Tesla, Inc. - Common Stock' → 'Tesla, Inc.'"""
+    n = str(name).split(" - ")[0]
+    n = _US_NAME_TAIL.sub("", n).strip(" ,")
+    return n if len(n) <= limit else n[: limit - 1] + "…"
+
+
+def parse_nasdaqtraded(text: str) -> pd.DataFrame:
+    """
+    나스닥 심볼 디렉터리(nasdaqtraded.txt, '|' 구분)에서 미국 상장 보통주·ETF 목록.
+    테스트 종목, 워런트·유닛·권리·우선주·채권, '$'·'='가 들어간 기호는 뺀다.
+    """
+    lines = [ln for ln in str(text).splitlines() if ln and not ln.startswith("File Creation Time")]
+    if not lines:
+        return pd.DataFrame(columns=["Code", "Name"])
+    head = lines[0].split("|")
+    rows = []
+    for ln in lines[1:]:
+        f = dict(zip(head, ln.split("|")))
+        sym, name = f.get("Symbol", "").strip(), f.get("Security Name", "").strip()
+        if not sym or f.get("Test Issue", "N") == "Y" or any(c in sym for c in "$=^ "):
+            continue
+        if _US_SKIP_NAME.search(name):
+            continue
+        rows.append((sym.upper(), clean_us_name(name)))
+    return pd.DataFrame(rows, columns=["Code", "Name"]).drop_duplicates("Code")
+
+
+def load_us_static(path: str | None = None) -> pd.DataFrame:
+    """함께 배포한 us_tickers.csv + 옵션 거래가 많은 ETF·ADR"""
+    import os
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), US_STATIC_FILE)
+    try:
+        base = pd.read_csv(path, dtype=str)[["Code", "Name"]]
+    except Exception:  # noqa: BLE001
+        base = pd.DataFrame(columns=["Code", "Name"])
+    extra = pd.DataFrame(list(US_EXTRA.items()), columns=["Code", "Name"])
+    pop = pd.DataFrame([(t, t) for t in US_POPULAR], columns=["Code", "Name"])
+    return pd.concat([base, extra, pop], ignore_index=True).drop_duplicates("Code")
+
+
+def fetch_us_listing() -> tuple[pd.DataFrame, str]:
+    """미국 전체 상장 종목: 나스닥 심볼 디렉터리 → FinanceDataReader → 함께 배포한 기본 목록"""
+    static = load_us_static()
+    try:
+        import requests
+        resp = requests.get(NASDAQ_TRADED_URL, headers=_UA, timeout=8)
+        resp.raise_for_status()
+        df = parse_nasdaqtraded(resp.text)
+        if len(df) > 3000:
+            return pd.concat([df, static], ignore_index=True).drop_duplicates("Code"), f"미국 상장 {len(df):,}개"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import FinanceDataReader as fdr
+        parts = []
+        for ex in ("NASDAQ", "NYSE", "AMEX"):
+            d = fdr.StockListing(ex)
+            if {"Symbol", "Name"} <= set(d.columns):
+                parts.append(d[["Symbol", "Name"]].rename(columns={"Symbol": "Code"}))
+        if parts:
+            df = pd.concat(parts, ignore_index=True).astype(str)
+            df["Name"] = df["Name"].map(clean_us_name)
+            if len(df) > 3000:
+                return pd.concat([df, static], ignore_index=True).drop_duplicates("Code"), f"미국 상장 {len(df):,}개"
+    except Exception:  # noqa: BLE001
+        pass
+    return static, f"미국 주요 종목 {len(static):,}개 (S&P 500·600, 나스닥100, 다우, 주요 ETF)"
+
+
+def build_search_options(kr: pd.DataFrame, us: pd.DataFrame) -> pd.DataFrame:
+    """
+    자동완성용 목록. 열: Label(화면에 보이는 글자, 앞글자 검색 대상), Code, Name, Market.
+    순서: 지수·코인 → 미국(티커 알파벳 순) → 한국 코드 → 한국 이름(시가총액 순) → 미국 종목의 한글 이름
+    """
+    rows = []
+
+    def add(label, code, name, market):
+        rows.append((label, code, name, market))
+
+    add(f"KOSPI200 · {INDEX_NAME} 지수 · 한국", INDEX_CODE, INDEX_NAME, INDEX_MARKET)
+    add(f"{INDEX_NAME} 지수 · KOSPI200 · 한국", INDEX_CODE, INDEX_NAME, INDEX_MARKET)
+    for code, (name, _) in US_INDICES.items():
+        add(f"{code.lstrip('^')} · {name} 지수 · 미국", code, f"{name} 지수", "US_INDEX")
+        add(f"{name} 지수 · {code.lstrip('^')} · 미국", code, f"{name} 지수", "US_INDEX")
+    for cur, nm in CRYPTO_NAMES.items():
+        kname = nm.split(" (")[0]
+        add(f"{cur} · {kname} · 코인 옵션(Deribit)", cur, nm, "CRYPTO")
+        add(f"{kname} · {cur} · 코인 옵션(Deribit)", cur, nm, "CRYPTO")
+    us = us.copy()
+    us["Code"] = us["Code"].astype(str).str.upper()
+    for code, name in sorted(zip(us["Code"], us["Name"].astype(str))):
+        kname = US_POPULAR.get(code, ("", []))[0]
+        mid = " · ".join(x for x in (kname, name if name != code else "") if x)
+        add(f"{code} · {mid} · 미국" if mid else f"{code} · 미국", code, f"{kname or name} ({code})", "US")
+    kr = kr[kr["Code"] != INDEX_CODE]
+    for code, name, market in kr[["Code", "Name", "Market"]].astype(str).itertuples(index=False, name=None):
+        add(f"{code.zfill(6)} · {name} · {market}", code.zfill(6), name, market)
+    for code, name, market in kr[["Code", "Name", "Market"]].astype(str).itertuples(index=False, name=None):
+        add(f"{name} · {code.zfill(6)} · {market}", code.zfill(6), name, market)
+    for code, (kname, _) in US_POPULAR.items():
+        if kname.upper() != code:
+            add(f"{kname} · {code} · 미국", code, f"{kname} ({code})", "US")
+    return pd.DataFrame(rows, columns=["Label", "Code", "Name", "Market"]).drop_duplicates("Label")
+
+
+def prefix_matches(options: pd.DataFrame, typed: str, limit: int = 20) -> pd.DataFrame:
+    """앞글자 검색 (대소문자·공백 무시). 화면의 자동완성과 같은 규칙 — 테스트용"""
+    t = normalize(typed)
+    lab = options["Label"].map(normalize)
+    return options[lab.str.startswith(t)].head(limit)

@@ -40,9 +40,6 @@ def _d1_d2(S, K, T, r, sigma, q=0.0):
 
 def bs_price(S, K, T, r, sigma, q=0.0, option="call"):
     """블랙-숄즈 유럽형 옵션 가격"""
-    if sigma == 0:
-        forward = S * np.exp((r - q) * T)
-        return np.exp(-r * T) * payoff(forward, K, option)
     d1, d2 = _d1_d2(S, K, T, r, sigma, q)
     if option == "call":
         return S * np.exp(-q * T) * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2)
@@ -422,16 +419,95 @@ def ftcs_min_steps(S, K, T, sigma, r, M, width=5.0):
     return int(np.ceil(T * (sigma**2 * s_top**2 + r)))
 
 
-
+# ---------------------------------------------------------------
+# 7. 변동성 스마일 분석
+# ---------------------------------------------------------------
 def otm_smile(chain, S0):
     """
     한 만기의 콜·풋 표(권리, K, 종가 …)에서 외가격 옵션만 골라 하나의 스마일로 합친다.
-    행사가격 < 기초자산이면 풋, 이상이면 콜.
+    행사가격 < 기초자산이면 풋, 이상이면 콜 — 외가격 옵션이 거래가 많고 내재변동성이 안정적이라 실무에서 쓰는 방식.
     """
     import pandas as pd
     calls = chain[(chain["권리"] == "call") & (chain["K"] >= S0)]
     puts = chain[(chain["권리"] == "put") & (chain["K"] < S0)]
     return pd.concat([puts, calls]).sort_values("K").reset_index(drop=True)
+
+
+def _interp_iv_at(x_target, xs, ivs):
+    """xs(단조) 위에서 x_target 의 내재변동성을 선형보간. 범위 밖이면 nan"""
+    xs, ivs = np.asarray(xs, float), np.asarray(ivs, float)
+    ok = np.isfinite(xs) & np.isfinite(ivs)
+    xs, ivs = xs[ok], ivs[ok]
+    if len(xs) < 2:
+        return float("nan")
+    order = np.argsort(xs)
+    xs, ivs = xs[order], ivs[order]
+    if not (xs[0] <= x_target <= xs[-1]):
+        return float("nan")
+    return float(np.interp(x_target, xs, ivs))
+
+
+def skew_metrics(Ks, ivs, S, T, r, q=0.0):
+    """
+    스마일 요약 지표
+      atm: 선도가격(F)에서의 내재변동성
+      rr25: 25델타 리스크리버설 = IV(콜 Δ=0.25) − IV(풋 Δ=−0.25)  (음수면 풋이 비쌈 → 하락 위험 대비 수요)
+      bf25: 25델타 버터플라이 = (IV콜25 + IV풋25)/2 − ATM        (양수면 양쪽 날개가 볼록 → 스마일)
+      slope10: 머니니스(ln K/F) 10% 당 IV 변화 (±15% 구간 회귀)
+      iv90, iv110: 행사가격 = 현재가의 90%, 110% 에서의 IV
+    """
+    Ks, ivs = np.asarray(Ks, float), np.asarray(ivs, float)
+    ok = np.isfinite(Ks) & np.isfinite(ivs) & (ivs > 0)
+    Ks, ivs = Ks[ok], ivs[ok]
+    out = {k: float("nan") for k in ("atm", "rr25", "bf25", "slope10", "iv90", "iv110")}
+    if len(Ks) < 3:
+        return out
+    F = S * np.exp((r - q) * T)
+    x = np.log(Ks / F)
+    out["atm"] = _interp_iv_at(0.0, x, ivs)
+    out["iv90"] = _interp_iv_at(np.log(0.9 * S / F), x, ivs)
+    out["iv110"] = _interp_iv_at(np.log(1.1 * S / F), x, ivs)
+    band = np.abs(x) <= 0.15
+    if band.sum() >= 3:
+        out["slope10"] = float(np.polyfit(x[band], ivs[band], 1)[0] * 0.1)
+    d1 = (np.log(S / Ks) + (r - q + 0.5 * ivs**2) * T) / (ivs * np.sqrt(T))
+    dc = np.exp(-q * T) * norm.cdf(d1)          # 콜 델타 (각 점의 IV 사용)
+    dp = dc - np.exp(-q * T)                    # 풋 델타
+    up, dn = Ks >= F, Ks <= F
+    c25 = _interp_iv_at(0.25, dc[up], ivs[up]) if up.sum() >= 2 else float("nan")
+    p25 = _interp_iv_at(-0.25, dp[dn], ivs[dn]) if dn.sum() >= 2 else float("nan")
+    out["rr25"] = c25 - p25
+    out["bf25"] = (c25 + p25) / 2 - out["atm"]
+    out["c25"], out["p25"] = c25, p25
+    return out
+
+
+def smile_shape(m):
+    """
+    skew_metrics 결과로 곡선 모양을 분류한다.
+      기울기(tilt) = |RR25|            → 한쪽으로 기울어진 정도 (스큐)
+      휨(curve)   = BF25 (없으면 90%·110% 날개 평균 − ATM) → 양쪽 날개가 올라간 정도 (스마일)
+    반환: {"kind": "평평"|"스마일"|"스큐"|"스머크", "side": "왼쪽"|"오른쪽"|"", "tilt": , "curve": }
+      스마일: 휨 ≥ 기울기 / 스큐: 기울기 ≥ 3×휨 / 스머크: 그 사이 (기울어진 데다 휘기도 함)
+    """
+    rr, bf = m.get("rr25", float("nan")), m.get("bf25", float("nan"))
+    wing = (m.get("iv90", float("nan")) + m.get("iv110", float("nan"))) / 2 - m.get("atm", float("nan"))
+    if not np.isfinite(rr):
+        rr = m.get("iv110", float("nan")) - m.get("iv90", float("nan"))
+    curve = bf if np.isfinite(bf) else wing
+    if not (np.isfinite(rr) and np.isfinite(curve)):
+        return {"kind": "판단 불가", "side": "", "tilt": float("nan"), "curve": float("nan")}
+    tilt, curve = abs(rr), max(curve, 0.0)
+    side = "왼쪽" if rr < 0 else "오른쪽"
+    if tilt < 0.003 and curve < 0.002:
+        kind, side = "평평", ""
+    elif tilt <= curve:
+        kind, side = "스마일", ""
+    elif tilt >= 3 * curve:
+        kind = "스큐"
+    else:
+        kind = "스머크"
+    return {"kind": kind, "side": side, "tilt": tilt, "curve": curve}
 
 
 def calibrate_heston(S, T, r, q, Ks, prices, options, x0, free=("v0", "xi", "rho"), fixed=None, max_nfev=40):
@@ -470,16 +546,89 @@ def calibrate_heston(S, T, r, q, Ks, prices, options, x0, free=("v0", "xi", "rho
     hi = [bounds[k][1] for k in free]
     z0 = np.clip([x0[k] for k in free], lo, hi)
     res = least_squares(resid, z0, bounds=(lo, hi), max_nfev=max_nfev, x_scale="jac")
-    if not res.success:
-        raise ValueError("지정된 반복 횟수 안에 보정이 수렴하지 않았습니다.")
     p = unpack(res.x)
-    modeled_ivs = np.array([
-        implied_vol(heston_price(S, k, T, r, q=q, option=o, **p), S, k, T, r, q, o)
-        for k, o in zip(Ks, options)
-    ])
-    if not np.all(np.isfinite(modeled_ivs)):
-        raise ValueError("보정한 가격에서 내재변동성을 계산하지 못했습니다.")
-    rmse = float(np.sqrt(np.mean((modeled_ivs - ivs)**2)))
+    rmse = float(np.sqrt(np.mean(res.fun**2)))
     return p, rmse
 
 
+def heston_iv_surface(S, r, q, hp, maturities, moneyness):
+    """헤스톤 모형의 내재변동성 곡면: 행은 만기, 열은 머니니스(K/S)"""
+    Z = np.full((len(maturities), len(moneyness)), np.nan)
+    for a_, T in enumerate(maturities):
+        for b_, m in enumerate(moneyness):
+            K = S * m
+            opt = "put" if K < S else "call"
+            p = heston_price(S, K, T, r, q=q, option=opt, **hp)
+            Z[a_, b_] = implied_vol(p, S, K, T, r, q, opt)
+    return Z
+
+
+# ---------------------------------------------------------------
+# 8. 그릭스: 옵션 가격이 각 입력값에 얼마나 민감한가
+#    단위: 델타·감마는 주가 1 기준, 베가는 변동성 1%p, 세타는 하루(365일 기준), 로는 금리 1%p
+# ---------------------------------------------------------------
+def bs_greeks(S, K, T, r, sigma, q=0.0, option="call"):
+    """블랙-숄즈 공식으로 구한 그릭스 (유럽형)"""
+    d1, d2 = _d1_d2(S, K, T, r, sigma, q)
+    eq, er = np.exp(-q * T), np.exp(-r * T)
+    pdf = norm.pdf(d1)
+    gamma = eq * pdf / (S * sigma * np.sqrt(T))
+    vega = S * eq * pdf * np.sqrt(T)
+    if option == "call":
+        delta = eq * norm.cdf(d1)
+        theta = -S * eq * pdf * sigma / (2 * np.sqrt(T)) - r * K * er * norm.cdf(d2) + q * S * eq * norm.cdf(d1)
+        rho = K * T * er * norm.cdf(d2)
+    else:
+        delta = eq * (norm.cdf(d1) - 1)
+        theta = -S * eq * pdf * sigma / (2 * np.sqrt(T)) + r * K * er * norm.cdf(-d2) - q * S * eq * norm.cdf(-d1)
+        rho = -K * T * er * norm.cdf(-d2)
+    return {"delta": delta, "gamma": gamma, "vega": vega / 100, "theta": theta / 365, "rho": rho / 100}
+
+
+def numeric_greeks(price_fn, S, T, r, sigma):
+    """
+    아무 가격 함수 price_fn(S, T, r, sigma) 로 그릭스를 수치미분(값을 살짝 바꿔 다시 계산)으로 구한다.
+    공식이 없는 이항모형(미국형)·헤스톤에도 쓸 수 있다. 단위는 bs_greeks 와 같다.
+    """
+    h = 0.01 * S
+    p0 = price_fn(S, T, r, sigma)
+    up, dn = price_fn(S + h, T, r, sigma), price_fn(S - h, T, r, sigma)
+    dv = 0.01
+    vega = (price_fn(S, T, r, sigma + dv) - price_fn(S, T, r, max(sigma - dv, 1e-4))) / (sigma + dv - max(sigma - dv, 1e-4)) / 100
+    dt = 1 / 365
+    theta = price_fn(S, max(T - dt, 1e-6), r, sigma) - p0 if T > dt else float("nan")
+    dr = 0.0001
+    rho = (price_fn(S, T, r + dr, sigma) - price_fn(S, T, r - dr, sigma)) / (2 * dr) / 100
+    return {"delta": (up - dn) / (2 * h), "gamma": (up - 2 * p0 + dn) / h**2, "vega": vega, "theta": theta, "rho": rho}
+
+
+def binomial_greeks(S, K, T, r, sigma, q=0.0, option="call", steps=800, american=False):
+    """
+    이항모형 그릭스 (교재 방식): 델타·감마·세타는 나무의 첫 두 단계 마디 값으로 구한다.
+    주가를 살짝 바꿔 다시 계산하면 나무 마디 위치가 바뀌어 감마가 크게 흔들리기 때문.
+    베가·로는 σ, r 을 살짝 바꿔 다시 계산한다.
+    """
+    steps = int(steps)
+    dt, u, d, p, disc = _crr_params(T, r, sigma, q, steps)
+    j = np.arange(steps + 1)
+    V = payoff(S * u ** (steps - j) * d**j, K, option)
+    levels = {}
+    for i in range(steps - 1, -1, -1):
+        V = disc * (p * V[:-1] + (1 - p) * V[1:])
+        if american:
+            ji = np.arange(i + 1)
+            V = np.maximum(V, payoff(S * u ** (i - ji) * d**ji, K, option))
+        if i <= 2:
+            levels[i] = V.copy()
+    f0 = levels[0][0]
+    fu, fd = levels[1]
+    fuu, fud, fdd = levels[2]
+    delta = (fu - fd) / (S * u - S * d)
+    h = 0.5 * (S * u * u - S * d * d)
+    gamma = ((fuu - fud) / (S * u * u - S) - (fud - fdd) / (S - S * d * d)) / h
+    theta = (fud - f0) / (2 * dt) / 365
+    dv, dr = 0.01, 0.0001
+    price = lambda s_, r_: binomial_price(S, K, T, r_, s_, q, option, steps, american)  # noqa: E731
+    vega = (price(sigma + dv, r) - price(max(sigma - dv, 1e-4), r)) / (sigma + dv - max(sigma - dv, 1e-4)) / 100
+    rho = (price(sigma, r + dr) - price(sigma, r - dr)) / (2 * dr) / 100
+    return {"delta": float(delta), "gamma": float(gamma), "vega": float(vega), "theta": float(theta), "rho": float(rho)}

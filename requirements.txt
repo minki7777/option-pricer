@@ -1,9 +1,10 @@
-streamlit>=1.40
+streamlit>=1.45
 plotly>=5.20
 numpy>=1.26
 scipy>=1.11
 pandas>=2.0
 pytest>=8.0
 finance-datareader
-yfinance
+yfinance>=1.3
+curl_cffi
 requests>=2.31

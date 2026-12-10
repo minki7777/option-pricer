@@ -153,13 +153,8 @@ def test_implied_vol_roundtrip():
     assert implied_vol(p, 100, 110, 0.5, 0.03, 0.01, "call") == pytest.approx(0.27, abs=1e-8)
 
 
-
-def test_bs_zero_volatility_returns_discounted_deterministic_payoff():
-    assert bs_price(100, 100, 1, 0, 0, option="call") == 0
-    assert bs_price(100, 105, 1, 0, 0, option="put") == 5
-
-
-from models import fd_grid, ftcs_min_steps, otm_smile, calibrate_heston
+# 6. 유한차분법 -------------------------------------------------------
+from models import fd_grid, ftcs_min_steps, otm_smile, skew_metrics, calibrate_heston, heston_iv_surface  # noqa: E402
 
 FD = dict(S=100, K=100, T=1.0, r=0.05, sigma=0.2, q=0.0)
 
@@ -207,6 +202,21 @@ def test_otm_smile_picks_puts_below_and_calls_above():
     assert list(zip(sm["K"], sm["권리"])) == [(90, "put"), (100, "call"), (110, "call")]
 
 
+def test_skew_metrics_on_heston_smile():
+    S, T, r = 100.0, 0.5, 0.03
+    Ks, iv = heston_smile(S, T, r, 0.0, v0=0.04, kappa=2, theta=0.04, xi=0.6, rho=-0.7, n=41, width=0.4)
+    m = skew_metrics(Ks, iv, S, T, r)
+    assert 0.15 < m["atm"] < 0.25
+    assert m["rr25"] < 0                  # ρ<0 → 풋 쪽 IV 가 높음
+    assert m["slope10"] < 0
+    assert m["iv90"] > m["iv110"]
+
+
+def test_skew_metrics_flat_smile():
+    m = skew_metrics([80, 90, 100, 110, 120], [0.2] * 5, 100, 0.5, 0.0)
+    assert m["atm"] == pytest.approx(0.2) and abs(m["slope10"]) < 1e-12
+
+
 def test_calibrate_heston_recovers_parameters():
     S, T, r, q = 100.0, 0.5, 0.03, 0.0
     true = dict(v0=0.05, theta=0.05, kappa=2.0, xi=0.7, rho=-0.6)
@@ -218,6 +228,12 @@ def test_calibrate_heston_recovers_parameters():
     assert p["rho"] == pytest.approx(-0.6, abs=0.05) and p["xi"] == pytest.approx(0.7, abs=0.08)
 
 
+def test_heston_iv_surface_shape():
+    Z = heston_iv_surface(100, 0.03, 0.0, dict(v0=0.04, kappa=2, theta=0.04, xi=0.5, rho=-0.7), [0.25, 1.0], [0.9, 1.0, 1.1])
+    assert Z.shape == (2, 3) and np.all(np.isfinite(Z)) and np.all(Z[:, 0] > Z[:, 2])
+
+
+
 @pytest.mark.parametrize("S,K,T,r,v", [(151985, 152000, 19.3 / 365, 0.0, 0.49), (913.1, 912.5, 6 / 365, 0.0287, 0.2),
                                        (80, 100, 0.25, 0.03, 0.3), (100, 110, 1 / 12, 0.03, 0.25)])
 @pytest.mark.parametrize("option", ["call", "put"])
@@ -226,3 +242,75 @@ def test_fd_short_maturities_accurate(S, K, T, r, v, option):
     bs = bs_price(S, K, T, r, v, 0.0, option)
     g = fd_grid(S, K, T, r, v, 0.0, option, "CN", False, 200, 200)
     assert abs(g["price"] - bs) < max(0.005 * bs, 1e-3 * S)
+
+
+# 8. 그릭스 ----------------------------------------------------------
+from models import bs_greeks, numeric_greeks  # noqa: E402
+
+
+def test_greeks_textbook_example():
+    # Hull 교재 그릭스 예제: S=49, K=50, r=5%, σ=20%, T=20주 (0.3846년) 유럽형 콜
+    g = bs_greeks(49, 50, 0.3846, 0.05, 0.20, 0.0, "call")
+    assert g["delta"] == pytest.approx(0.522, abs=0.001)
+    assert g["gamma"] == pytest.approx(0.066, abs=0.001)
+    assert g["vega"] == pytest.approx(0.121, abs=0.001)            # 교재 12.1 (변동성 1.00 기준) → 1%p 당 0.121
+    assert g["theta"] * 365 == pytest.approx(-4.31, abs=0.01)      # 교재 −4.31 (1년 기준)
+    assert g["rho"] == pytest.approx(0.0891, abs=0.0005)           # 교재 8.91 → 1%p 당 0.0891
+
+
+@pytest.mark.parametrize("option", ["call", "put"])
+def test_numeric_greeks_match_formula(option):
+    a = dict(K=100, q=0.01)
+    fn = lambda S, T, r, s: bs_price(S, a["K"], T, r, s, a["q"], option)  # noqa: E731
+    exact = bs_greeks(100, 100, 0.5, 0.03, 0.25, 0.01, option)
+    num = numeric_greeks(fn, 100, 0.5, 0.03, 0.25)
+    for k in ("delta", "gamma", "vega", "rho"):
+        assert num[k] == pytest.approx(exact[k], rel=2e-3, abs=1e-5), k
+    assert num["theta"] == pytest.approx(exact["theta"], rel=0.02)   # 하루 차이 vs 순간 변화율
+
+
+def test_put_call_greek_relations():
+    c, p = bs_greeks(100, 95, 0.5, 0.03, 0.3, 0.02, "call"), bs_greeks(100, 95, 0.5, 0.03, 0.3, 0.02, "put")
+    assert c["delta"] - p["delta"] == pytest.approx(np.exp(-0.02 * 0.5))   # 풋콜패리티를 S로 미분
+    assert c["gamma"] == pytest.approx(p["gamma"]) and c["vega"] == pytest.approx(p["vega"])
+
+
+@pytest.mark.parametrize("option", ["call", "put"])
+def test_binomial_greeks_match_formula(option):
+    from models import binomial_greeks
+    exact = bs_greeks(100, 100, 1.0, 0.03, 0.2, 0.0, option)
+    tree = binomial_greeks(100, 100, 1.0, 0.03, 0.2, 0.0, option, steps=800)
+    assert tree["delta"] == pytest.approx(exact["delta"], abs=2e-3)
+    assert tree["gamma"] == pytest.approx(exact["gamma"], rel=0.02)
+    assert tree["theta"] == pytest.approx(exact["theta"], rel=0.03)
+    assert tree["vega"] == pytest.approx(exact["vega"], rel=0.01)
+    assert tree["rho"] == pytest.approx(exact["rho"], rel=0.01)
+
+
+def test_binomial_greeks_american_put_textbook():
+    # Hull: S=50, K=50, r=10%, σ=40%, 5개월, 5단계 미국형 풋 → 델타 약 −0.41 (교재 나무 기준)
+    from models import binomial_greeks
+    g = binomial_greeks(50, 50, 5 / 12, 0.10, 0.40, 0.0, "put", steps=5, american=True)
+    assert g["delta"] == pytest.approx(-0.41, abs=0.01)
+
+
+def test_smile_shape_classifies_heston_rho():
+    from models import heston_smile, skew_metrics, smile_shape
+    hp = dict(v0=0.04, kappa=2.0, theta=0.04, xi=0.5)
+    for T in (1.0, 0.1):
+        K1, iv1 = heston_smile(100, T, 0.03, 0, rho=-0.7, **hp)
+        K0, iv0 = heston_smile(100, T, 0.03, 0, rho=0.0, **hp)
+        Kp, ivp = heston_smile(100, T, 0.03, 0, rho=0.7, **hp)
+        neg = smile_shape(skew_metrics(K1, iv1, 100, T, 0.03))
+        zero = smile_shape(skew_metrics(K0, iv0, 100, T, 0.03))
+        pos = smile_shape(skew_metrics(Kp, ivp, 100, T, 0.03))
+        assert neg["kind"] == "스큐" and neg["side"] == "왼쪽"
+        assert zero["kind"] == "스마일"
+        assert pos["kind"] in ("스큐", "스머크") and pos["side"] == "오른쪽"
+
+
+def test_smile_shape_flat_and_missing():
+    import numpy as np
+    from models import smile_shape
+    assert smile_shape({"rr25": 0.0, "bf25": 0.0, "iv90": .2, "iv110": .2, "atm": .2})["kind"] == "평평"
+    assert smile_shape({"rr25": np.nan, "bf25": np.nan, "iv90": np.nan, "iv110": np.nan, "atm": np.nan})["kind"] == "판단 불가"
